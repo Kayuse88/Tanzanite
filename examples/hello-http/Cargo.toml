@@ -1,0 +1,11 @@
+[package]
+name = "hello-http"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+tanzanite-apphost = { path = "../../crates/tanzanite-apphost" }
+tanzanite-rust = { path = "../../crates/tanzanite-rust" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

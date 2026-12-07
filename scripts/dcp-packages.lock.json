@@ -1,0 +1,35 @@
+{
+  "dcp_version": "0.27.3",
+  "dcp_commit": "02587e8f87bc76cb01d6baf60314c693b7a88976",
+  "nuget_version": "17.0.0",
+  "targets": {
+    "aarch64-apple-darwin": {
+      "rid": "osx-arm64",
+      "sha256": "134ec07aca1e98b6e0e3f55171824e18b8f37f97852d04ec287027f46ceedfdc"
+    },
+    "aarch64-pc-windows-msvc": {
+      "rid": "win-arm64",
+      "sha256": "36655131b65ee9016221953e5e78f7dd6b06e42b7a506265b7686fbf046ff536"
+    },
+    "aarch64-unknown-linux-gnu": {
+      "rid": "linux-arm64",
+      "sha256": "a2259da72f3048eab9c7ecb31762c09bdba08323bb2e6ed5b0bbf59bd83cfce4"
+    },
+    "x86_64-apple-darwin": {
+      "rid": "osx-x64",
+      "sha256": "e601751f93f2bd3a6110c9f21e241a69c2109a78e61ac7adfbf6b3e0b54f27b2"
+    },
+    "x86_64-pc-windows-msvc": {
+      "rid": "win-x64",
+      "sha256": "16dc9f9d8fd63475c9c25390646b5812d72281ff1124108eb863db131b45fe04"
+    },
+    "x86_64-unknown-linux-gnu": {
+      "rid": "linux-x64",
+      "sha256": "73aec2a85a6138c40c53a08f35d76c97cfcdf8c807b1fc1359e91406201e2487"
+    },
+    "x86_64-unknown-linux-musl": {
+      "rid": "linux-musl-x64",
+      "sha256": "c7106b6a3c953a66a2ab67e258e8d1f439ec94e08b7f1d4952c8fad416e69028"
+    }
+  }
+}

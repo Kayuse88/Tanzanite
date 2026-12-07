@@ -1,0 +1,11 @@
+[package]
+name = "hello-javascript"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+tanzanite-apphost = { path = "../../crates/tanzanite-apphost" }
+tanzanite-javascript = { path = "../../crates/tanzanite-javascript" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

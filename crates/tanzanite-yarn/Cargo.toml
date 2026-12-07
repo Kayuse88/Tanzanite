@@ -1,0 +1,12 @@
+[package]
+name = "tanzanite-yarn"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+tanzanite-apphost = { path = "../tanzanite-apphost" }
+
+[dev-dependencies]
+tanzanite-core = { path = "../tanzanite-core" }
+tempfile = "3"

@@ -1,0 +1,89 @@
+name: Package and verify Tanzanite
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - '**'
+  pull_request:
+    paths:
+      - '.github/workflows/package.yml'
+      - 'scripts/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install native Rust toolchain
+        if: matrix.target != 'x86_64-unknown-linux-musl'
+        run: rustup default stable-${{ matrix.target }}
+
+      - uses: actions/setup-python@v6
+        if: matrix.target != 'x86_64-unknown-linux-musl'
+        with:
+          python-version: '3.13'
+
+      - name: Build package and test the extracted CLI
+        if: matrix.target != 'x86_64-unknown-linux-musl'
+        env:
+          TANZANITE_TEST_ARCHIVE: ${{ github.workspace }}/dist/tanzanite-${{ matrix.target }}.tar.gz
+        run: |
+          python scripts/test_package_cli.py
+          python scripts/package_cli.py --target ${{ matrix.target }}
+          cargo test --locked -p tanzanite-cli --test bundle_smoke -- --ignored
+        shell: bash
+
+      - name: Build and test on native musl
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -e TARGET -e CARGO_INCREMENTAL -e CARGO_PROFILE_DEV_DEBUG rust:alpine \
+            sh -ec '
+              apk add --no-cache build-base python3
+              python3 scripts/test_package_cli.py
+              python3 scripts/package_cli.py --target "$TARGET"
+              TANZANITE_TEST_ARCHIVE="/work/dist/tanzanite-$TARGET.tar.gz" cargo test --locked -p tanzanite-cli --test bundle_smoke -- --ignored
+            '
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: tanzanite-${{ matrix.target }}
+          path: |
+            dist/tanzanite-${{ matrix.target }}.tar.gz
+            dist/tanzanite-${{ matrix.target }}.tar.gz.sha256
+          compression-level: 0
+          if-no-files-found: error

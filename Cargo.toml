@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tanzanite-core",
+    "crates/tanzanite-dcp",
+    "crates/tanzanite-apphost",
+    "crates/tanzanite-cli",
+    "crates/tanzanite-cargo",
+    "crates/tanzanite-rust",
+    "crates/tanzanite-javascript",
+    "crates/tanzanite-python",
+    "crates/tanzanite-pnpm",
+    "crates/tanzanite-bun",
+    "crates/tanzanite-yarn",
+    "crates/tanzanite-turbo",
+    "examples/hello-http",
+    "examples/hello-http/web",
+    "examples/hello-javascript",
+    "examples/hello-python",
+    "examples/monorepo/apphost",
+    "examples/redis-api/api",
+    "examples/redis-api/apphost",
+]
+default-members = ["crates/tanzanite-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

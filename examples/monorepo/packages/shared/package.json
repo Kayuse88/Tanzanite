@@ -1,0 +1,7 @@
+{
+  "name": "@tanzanite/shared",
+  "version": "0.0.0",
+  "private": true,
+  "exports": "./dist/message.txt",
+  "scripts": { "build": "node build.mjs" }
+}

@@ -1,0 +1,198 @@
+mod bundle;
+mod project;
+mod session;
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use tokio::process::Command;
+
+#[derive(Parser)]
+#[command(
+    name = "tanzanite",
+    version,
+    about = "Run and inspect a local Tanzanite AppHost"
+)]
+struct Cli {
+    /// Cargo manifest of the AppHost package or workspace
+    #[arg(long, global = true, value_name = "PATH")]
+    manifest_path: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Build the AppHost package and run a local DCP session
+    Run {
+        /// AppHost binary target (defaults to the package's default-run)
+        #[arg(long)]
+        bin: Option<String>,
+    },
+    /// Show resource state, process IDs and allocated endpoints
+    Ps {
+        /// Select a specific run ID
+        #[arg(long)]
+        run: Option<String>,
+    },
+    /// Read a resource's console output
+    Logs {
+        /// Resource name as declared in the AppHost
+        resource: String,
+        /// Continue streaming new output
+        #[arg(short, long)]
+        follow: bool,
+        /// Console output stream
+        #[arg(long, value_enum, default_value = "stdout")]
+        source: Source,
+        /// Select a specific run ID
+        #[arg(long)]
+        run: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Source {
+    Stdout,
+    Stderr,
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    match execute(cli).await {
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            eprintln!("tanzanite: {error:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn execute(cli: Cli) -> Result<i32> {
+    let manifest = cli.manifest_path.as_deref();
+    match cli.command {
+        Action::Run { bin } => run(&project::locate_manifest(manifest)?, bin.as_deref()).await,
+        Action::Ps { run } => {
+            current_session(manifest, run.as_deref())
+                .await?
+                .print_resources();
+            Ok(0)
+        }
+        Action::Logs {
+            resource,
+            follow,
+            source,
+            run,
+        } => {
+            let session = current_session(manifest, run.as_deref()).await?;
+            let source = match source {
+                Source::Stdout => "stdout",
+                Source::Stderr => "stderr",
+            };
+            session.logs(&resource, follow, source).await?;
+            Ok(0)
+        }
+    }
+}
+
+async fn current_session(
+    manifest: Option<&Path>,
+    run: Option<&str>,
+) -> Result<session::ActiveSession> {
+    let workspace = if run.is_some() && manifest.is_none() {
+        None
+    } else {
+        let path = project::locate_manifest(manifest)?;
+        Some(project::workspace_root(&path).await?)
+    };
+    session::select(workspace.as_deref(), run).await
+}
+
+async fn run(manifest: &Path, bin: Option<&str>) -> Result<i32> {
+    let shutdown = termination();
+    tokio::pin!(shutdown);
+    let apphost = tokio::select! {
+        biased;
+        signal = &mut shutdown => return Ok(signal?),
+        apphost = project::build(manifest, bin) => apphost?,
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut command = Command::new(&apphost.executable);
+    match bundle::dcp_path()? {
+        Some(path) => {
+            command.env("TANZANITE_DCP_PATH", path);
+        }
+        None => {
+            command.env_remove("TANZANITE_DCP_PATH");
+        }
+    }
+    command
+        .current_dir(&apphost.directory)
+        .env("TANZANITE_RUN_ID", &id)
+        .env("TANZANITE_APPHOST_DIR", &apphost.directory)
+        .env("TANZANITE_WORKSPACE", &apphost.workspace)
+        .env("TANZANITE_CLI_PARENT", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // Keep terminal signals on the CLI. Closing the inherited pipe requests
+    // graceful shutdown even before the AppHost has published its local API.
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("could not launch {}", apphost.executable.display()))?;
+    let liveness = child.stdin.take().context("missing AppHost control pipe")?;
+    eprintln!("Tanzanite run {id}");
+    let status = tokio::select! {
+        result = child.wait() => result?,
+        signal = &mut shutdown => {
+            signal?;
+            drop(liveness);
+            child.wait().await?
+        },
+    };
+    Ok(exit_code(status))
+}
+
+fn exit_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().map_or(1, |signal| 128 + signal)
+    }
+    #[cfg(not(unix))]
+    {
+        1
+    }
+}
+
+#[cfg(unix)]
+async fn termination() -> io::Result<i32> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        _ = interrupt.recv() => Ok(130),
+        _ = terminate.recv() => Ok(143),
+    }
+}
+
+#[cfg(windows)]
+async fn termination() -> io::Result<i32> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
+    tokio::select! {
+        _ = interrupt.recv() => Ok(130),
+        _ = ctrl_break.recv() => Ok(130),
+    }
+}

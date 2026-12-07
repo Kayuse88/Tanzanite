@@ -1,0 +1,12 @@
+{
+  "$schema": "https://turborepo.com/schema.json",
+  "globalPassThroughEnv": ["pnpm_config_verify_deps_before_run"],
+  "tasks": {
+    "build": { "dependsOn": ["^build"], "outputs": ["dist/**"] },
+    "dev": {
+      "persistent": true,
+      "cache": false,
+      "passThroughEnv": ["PORT", "API_ADDR"]
+    }
+  }
+}

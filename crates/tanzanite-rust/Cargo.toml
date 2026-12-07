@@ -1,0 +1,8 @@
+[package]
+name = "tanzanite-rust"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tanzanite-apphost = { path = "../tanzanite-apphost" }
+tanzanite-cargo = { path = "../tanzanite-cargo" }

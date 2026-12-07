@@ -1,0 +1,7 @@
+{
+  "name": "tanzanite-hello-javascript",
+  "private": true,
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}
