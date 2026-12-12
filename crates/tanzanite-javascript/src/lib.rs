@@ -1,15 +1,15 @@
-//! Register Node.js entry files and package scripts with a Tanzanite AppHost.
+//! Register Node.js entry files and package scripts with a Tanzanite Host.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use tanzanite_apphost::{AppHost, Process, Resource};
+use tanzanite::{Process, Resource, ResourceBuilder};
 
-/// Import this trait to add Node.js workloads to an AppHost.
+/// Import this trait to add Node.js workloads to a [ResourceBuilder].
 pub trait JavaScriptAppExt {
     /// Run `node -- <entrypoint>` in the project directory. Relative project paths
-    /// start at the AppHost's working directory and relative files at the project.
+    /// start at the Host's working directory and relative files at the project.
     fn add_node_app(
         &mut self,
         name: impl Into<String>,
@@ -27,7 +27,7 @@ pub trait JavaScriptAppExt {
     ) -> Result<Resource<'_, Process>>;
 }
 
-impl JavaScriptAppExt for AppHost {
+impl JavaScriptAppExt for ResourceBuilder {
     fn add_node_app(
         &mut self,
         name: impl Into<String>,
@@ -117,7 +117,7 @@ fn project_directory(name: &str, path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tanzanite_core::ResourceKindSpec;
+    use tanzanite::ResourceKindSpec;
 
     #[test]
     fn entrypoint_and_user_arguments_remain_individual_arguments() {
@@ -127,7 +127,7 @@ mod tests {
             .unwrap();
         let entry = project.path().join("my server.js");
         fs::write(&entry, "").unwrap();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         host.add_node_app("web", project.path(), "my server.js")
             .unwrap()
             .listen_tcp("http", "PORT")
@@ -155,7 +155,7 @@ mod tests {
             b"\xef\xbb\xbf{\"scripts\":{\"--serve dev\":\"node server.js\"}}",
         )
         .unwrap();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         host.add_javascript_app("web", project.path(), "--serve dev")
             .unwrap()
             .arg("two words")
@@ -179,7 +179,7 @@ mod tests {
         .unwrap();
         let child = project.path().join("child");
         fs::create_dir(&child).unwrap();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         assert!(host.add_javascript_app("web", &child, "start").is_err());
         fs::write(
             child.join("package.json"),
@@ -201,7 +201,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let file = project.path().join("entry.js");
         fs::write(&file, "").unwrap();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         assert!(host.add_node_app(" ", project.path(), &file).is_err());
         assert!(host.add_node_app("web", &file, "entry.js").is_err());
         assert!(host
@@ -219,7 +219,7 @@ mod tests {
         let entry = project.path().join("api.cjs");
         fs::write(project.path().join("main.cjs"), "").unwrap();
         std::os::unix::fs::symlink("main.cjs", &entry).unwrap();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         host.add_node_app("web", project.path(), "api.cjs").unwrap();
         let ResourceKindSpec::Process { args, .. } = &host.model().resources[0].kind else {
             panic!("expected process")

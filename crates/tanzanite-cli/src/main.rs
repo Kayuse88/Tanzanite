@@ -14,10 +14,10 @@ use tokio::process::Command;
 #[command(
     name = "tanzanite",
     version,
-    about = "Run and inspect a local Tanzanite AppHost"
+    about = "Run and inspect a local Tanzanite Host"
 )]
 struct Cli {
-    /// Cargo manifest of the AppHost package or workspace
+    /// Cargo manifest of the Host package or workspace
     #[arg(long, global = true, value_name = "PATH")]
     manifest_path: Option<PathBuf>,
     #[command(subcommand)]
@@ -26,9 +26,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Build the AppHost package and run a local DCP session
+    /// Build the Host package and run a local DCP session
     Run {
-        /// AppHost binary target (defaults to the package's default-run)
+        /// Host binary target (defaults to the package's default-run)
         #[arg(long)]
         bin: Option<String>,
     },
@@ -40,7 +40,7 @@ enum Action {
     },
     /// Read a resource's console output
     Logs {
-        /// Resource name as declared in the AppHost
+        /// Resource name as declared in the Host
         resource: String,
         /// Continue streaming new output
         #[arg(short, long)]
@@ -75,7 +75,7 @@ async fn main() {
 async fn execute(cli: Cli) -> Result<i32> {
     let manifest = cli.manifest_path.as_deref();
     match cli.command {
-        Action::Run { bin } => run(&project::locate_manifest(manifest)?, bin.as_deref()).await,
+        Action::Run { bin } => run(manifest, bin.as_deref()).await,
         Action::Ps { run } => {
             current_session(manifest, run.as_deref())
                 .await?
@@ -112,16 +112,16 @@ async fn current_session(
     session::select(workspace.as_deref(), run).await
 }
 
-async fn run(manifest: &Path, bin: Option<&str>) -> Result<i32> {
+async fn run(manifest: Option<&Path>, bin: Option<&str>) -> Result<i32> {
     let shutdown = termination();
     tokio::pin!(shutdown);
-    let apphost = tokio::select! {
+    let host = tokio::select! {
         biased;
         signal = &mut shutdown => return Ok(signal?),
-        apphost = project::build(manifest, bin) => apphost?,
+        host = project::build(manifest, bin) => host?,
     };
     let id = uuid::Uuid::new_v4().to_string();
-    let mut command = Command::new(&apphost.executable);
+    let mut command = Command::new(&host.executable);
     match bundle::dcp_path()? {
         Some(path) => {
             command.env("TANZANITE_DCP_PATH", path);
@@ -131,24 +131,26 @@ async fn run(manifest: &Path, bin: Option<&str>) -> Result<i32> {
         }
     }
     command
-        .current_dir(&apphost.directory)
+        .current_dir(&host.directory)
         .env("TANZANITE_RUN_ID", &id)
-        .env("TANZANITE_APPHOST_DIR", &apphost.directory)
-        .env("TANZANITE_WORKSPACE", &apphost.workspace)
+        .env("TANZANITE_HOST_DIR", &host.directory)
+        // Keep the original variable for projects written against the 0.1 CLI.
+        .env("TANZANITE_APPHOST_DIR", &host.directory)
+        .env("TANZANITE_WORKSPACE", &host.workspace)
         .env("TANZANITE_CLI_PARENT", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     // Keep terminal signals on the CLI. Closing the inherited pipe requests
-    // graceful shutdown even before the AppHost has published its local API.
+    // graceful shutdown even before the Host has published its local API.
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(windows)]
     command.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
     let mut child = command
         .spawn()
-        .with_context(|| format!("could not launch {}", apphost.executable.display()))?;
-    let liveness = child.stdin.take().context("missing AppHost control pipe")?;
+        .with_context(|| format!("could not launch {}", host.executable.display()))?;
+    let liveness = child.stdin.take().context("missing Host control pipe")?;
     eprintln!("Tanzanite run {id}");
     let status = tokio::select! {
         result = child.wait() => result?,

@@ -21,10 +21,10 @@ tanzanite logs build-web
 
 `build-web` shows `Finished`, while `api` and `web` show `Running`. Open the `http` address from the `web` row in a browser to see `Tanzanite web: Hello from Python`. Press Ctrl+C in the first terminal to end the session.
 
-| Resource | AppHost configuration and behavior |
+| Resource | Host configuration and behavior |
 | --- | --- |
 | `build-web` | `add_turbo_build` runs the `build` task for `@tanzanite/web`. Turbo builds `shared` first because of `dependsOn: ["^build"]` and the `workspace:*` dependency. Declaring `dist/**` as the output lets Turbo reuse the cached build on later runs. |
 | `api` | `add_pnpm_exec` selects `@tanzanite/api` and runs `server.py` from the package directory. `package.json` provides the pnpm package name, and the service uses the Python standard library. |
 | `web` | Once the API accepts TCP connections, `add_turbo_task` runs the `dev` task for `@tanzanite/web`. The `passThroughEnv` setting in `turbo.json` lets Node.js receive `PORT` and `API_ADDR` from DCP. |
 
-The AppHost controls how packages run and connect. The Turbo configuration controls task dependencies, caching, and environment variable forwarding. ([AppHost source](apphost/src/main.rs), [Turbo configuration](turbo.json))
+The Host controls how packages run and connect. The Turbo configuration controls task dependencies, caching, and environment variable forwarding. ([Host source](host/src/main.rs), [Turbo configuration](turbo.json))

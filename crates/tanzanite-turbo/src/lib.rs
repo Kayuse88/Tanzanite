@@ -1,4 +1,4 @@
-//! Register native Turborepo builds and development tasks with a Tanzanite AppHost.
+//! Register native Turborepo builds and development tasks with a Tanzanite Host.
 //!
 //! Use a finite task for builds that must finish before services start. Register
 //! a persistent task as a process to publish endpoints, attach environment
@@ -15,11 +15,11 @@
 //! directly to a standalone binary when needed.
 //!
 //! ```no_run
-//! use tanzanite_apphost::AppHost;
+//! use tanzanite::ResourceBuilder;
 //! use tanzanite_turbo::{TurboAppExt, TurboWorkspace};
 //!
 //! # fn main() -> anyhow::Result<()> {
-//! let mut app = AppHost::new();
+//! let mut app = ResourceBuilder::new();
 //! let workspace = TurboWorkspace::new("../frontend").filter("@example/web");
 //! app.add_turbo_build("assets", workspace.clone(), "build")?;
 //! app.add_turbo_task("web", workspace, "dev")?.listen_tcp("http", "PORT");
@@ -31,7 +31,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use tanzanite_apphost::{AppHost, Process, Resource};
+use tanzanite::{Process, Resource, ResourceBuilder};
 
 const TURBO: &str = if cfg!(windows) { "turbo.exe" } else { "turbo" };
 
@@ -44,7 +44,7 @@ pub struct TurboWorkspace {
 }
 
 impl TurboWorkspace {
-    /// Resolve a relative workspace root from the AppHost's working directory.
+    /// Resolve a relative workspace root from the Host's working directory.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -199,7 +199,7 @@ fn local_binary(modules: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Import this trait to add Turbo workloads to an AppHost.
+/// Import this trait to add Turbo workloads to a [ResourceBuilder].
 pub trait TurboAppExt {
     /// Register a persistent service. Extra `Resource::arg` values are passed
     /// through to the task after Turbo's `--` separator.
@@ -210,7 +210,7 @@ pub trait TurboAppExt {
         task: impl Into<String>,
     ) -> Result<Resource<'_, Process>>;
 
-    /// Run a finite Turbo task once per AppHost run, before services start.
+    /// Run a finite Turbo task once per Host run, before services start.
     fn add_turbo_build(
         &mut self,
         name: impl Into<String>,
@@ -219,7 +219,7 @@ pub trait TurboAppExt {
     ) -> Result<()>;
 }
 
-impl TurboAppExt for AppHost {
+impl TurboAppExt for ResourceBuilder {
     fn add_turbo_task(
         &mut self,
         name: impl Into<String>,
@@ -259,7 +259,7 @@ impl TurboAppExt for AppHost {
 mod tests {
     use super::*;
     use std::fs;
-    use tanzanite_core::{EnvValue, ResourceKindSpec, ResourceLifecycle};
+    use tanzanite::{EnvValue, ResourceKindSpec, ResourceLifecycle};
     use tempfile::tempdir;
 
     fn write_executable(path: &Path, contents: &[u8]) {
@@ -284,7 +284,7 @@ mod tests {
             .executable(&binary)
             .filter("@scope/my-app")
             .filter("...{./apps/has space}");
-        let mut app = AppHost::new();
+        let mut app = ResourceBuilder::new();
         app.add_turbo_build("build", workspace.clone(), "build")
             .unwrap();
         app.add_turbo_task("web", workspace, "dev")
@@ -333,7 +333,7 @@ mod tests {
         fs::write(dir.path().join("turbo.json"), "{}").unwrap();
         let nested = dir.path().join("packages");
         fs::create_dir(&nested).unwrap();
-        let mut app = AppHost::new();
+        let mut app = ResourceBuilder::new();
         let workspace = TurboWorkspace::new(dir.path()).executable("custom-turbo");
         assert!(app
             .add_turbo_task("web", nested, "dev")

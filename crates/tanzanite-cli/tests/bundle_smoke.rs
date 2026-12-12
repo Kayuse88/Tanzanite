@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{bail, ensure, Context, Result};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
-use tanzanite_core::SessionDescriptor;
+use tanzanite::SessionDescriptor;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout, Instant};
 
@@ -72,12 +72,12 @@ edition = "2021"
 name = "tanzanite-bundle-smoke"
 path = {}
 [dependencies]
-tanzanite-apphost = {{path = {}}}
+tanzanite-host = {{path = {}}}
 tanzanite-rust = {{path = {}}}
 tokio = {{version = "1", features = ["rt", "macros"]}}
 "#,
-            support::toml_path(&fixtures.join("bundle_apphost.rs"))?,
-            support::toml_path(&crates.join("tanzanite-apphost"))?,
+            support::toml_path(&fixtures.join("bundle_host.rs"))?,
+            support::toml_path(&crates.join("tanzanite-host"))?,
             support::toml_path(&crates.join("tanzanite-rust"))?
         ),
     )?;
@@ -215,7 +215,7 @@ impl Fixture {
                 .await
                 .context("timed out waiting for the CLI to stop")??;
             ensure!(status.success(), "CLI shutdown returned {status}");
-            ensure!(!descriptor.exists(), "AppHost left its session descriptor");
+            ensure!(!descriptor.exists(), "Host left its session descriptor");
             Ok(())
         }
         .await;
@@ -268,7 +268,7 @@ async fn relocated_cli_reuses_bundled_dcp_offline() -> Result<()> {
     let dcp_name = format!("dcp{}", env::consts::EXE_SUFFIX);
     let paths = env::var_os("PATH").unwrap_or_default();
     let fixture = Fixture {
-        project: dir.path().join("apphost"),
+        project: dir.path().join("host"),
         runtime: dir.path().join("runtime"),
         cache: dir.path().join("private cache"),
         offline_path: env::join_paths(

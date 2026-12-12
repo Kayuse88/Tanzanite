@@ -35,9 +35,9 @@ async fn ping(State(address): State<String>) -> (StatusCode, &'static str) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let address = env::var("REDIS_ADDR").context("AppHost must set REDIS_ADDR")?;
+    let address = env::var("REDIS_ADDR").context("Host must set REDIS_ADDR")?;
     redis_ping(&address).await.context("initial Redis PING")?;
-    let port: u16 = env::var("PORT").context("AppHost must set PORT")?.parse()?;
+    let port: u16 = env::var("PORT").context("Host must set PORT")?.parse()?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     println!(
         "Redis PONG via {address}; GET http://{}/ping",

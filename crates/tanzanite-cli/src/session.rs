@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use reqwest::{redirect::Policy, Client, Response, Url};
-use tanzanite_core::{sessions_dir, ResourceStatus, SessionDescriptor};
+use tanzanite::{sessions_dir, ResourceStatus, SessionDescriptor};
 use tokio::io::AsyncWriteExt;
 
 pub struct ActiveSession {
@@ -41,9 +41,9 @@ pub async fn select(workspace: Option<&Path>, run: Option<&str>) -> Result<Activ
             continue;
         }
         if !session.address.ip().is_loopback() || file_id != Some(&session.run_id) {
-            bail!("invalid AppHost address or run ID in {}", path.display());
+            bail!("invalid Host address or run ID in {}", path.display());
         }
-        // A hard exit can leave an old descriptor. Probe the authenticated AppHost
+        // A hard exit can leave an old descriptor. Probe the authenticated Host
         // endpoint before offering a session for selection.
         let request = client
             .get(format!("http://{}/v1/resources", session.address))
@@ -52,7 +52,7 @@ pub async fn select(workspace: Option<&Path>, run: Option<&str>) -> Result<Activ
         let response = match request.send().await {
             Ok(response) => response,
             Err(err) if run.is_none() && (err.is_connect() || err.is_timeout()) => continue,
-            Err(err) => return Err(err).context("could not contact AppHost"),
+            Err(err) => return Err(err).context("could not contact Host"),
         };
         // Another local server may have claimed a crashed session's old port.
         if run.is_none()
@@ -67,7 +67,7 @@ pub async fn select(workspace: Option<&Path>, run: Option<&str>) -> Result<Activ
             .await?
             .json()
             .await
-            .context("invalid AppHost resource list")?;
+            .context("invalid Host resource list")?;
         active.push(ActiveSession {
             descriptor: session,
             resources,
@@ -98,7 +98,7 @@ async fn checked(response: Response) -> Result<Response> {
     let status = response.status();
     if !status.is_success() {
         let detail = response.text().await.unwrap_or_default();
-        bail!("AppHost returned {status}: {}", detail.trim());
+        bail!("Host returned {status}: {}", detail.trim());
     }
     Ok(response)
 }
@@ -144,7 +144,7 @@ impl ActiveSession {
             ])
             .send()
             .await
-            .context("could not open AppHost logs")?;
+            .context("could not open Host logs")?;
         let mut response = checked(response).await?;
         let mut output = tokio::io::stdout();
         while let Some(bytes) = response.chunk().await? {

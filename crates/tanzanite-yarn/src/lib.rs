@@ -1,11 +1,11 @@
-//! Run scripts and executables in a Yarn project with a Tanzanite AppHost.
-//! Install the project's dependencies with Yarn before starting the AppHost.
+//! Run scripts and executables in a Yarn project with a Tanzanite Host.
+//! Install the project's dependencies with Yarn before starting the Host.
 //!
 //! ```no_run
-//! use tanzanite_apphost::AppHost;
+//! use tanzanite::ResourceBuilder;
 //! use tanzanite_yarn::{YarnAppExt, YarnWorkspace};
 //!
-//! let mut app = AppHost::new();
+//! let mut app = ResourceBuilder::new();
 //! let web = YarnWorkspace::new("../frontend").package("@acme/web");
 //! app.add_yarn_script("web", web, "dev")?.listen_tcp("http", "PORT");
 //! app.add_yarn_exec("check", "../frontend", "tsc")?.arg("--noEmit").run_to_completion();
@@ -17,7 +17,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
-use tanzanite_apphost::{AppHost, Process, Resource};
+use tanzanite::{Process, Resource, ResourceBuilder};
 
 /// A Yarn project and an optional workspace package name.
 #[derive(Clone, Debug)]
@@ -29,7 +29,7 @@ pub struct YarnWorkspace {
 
 impl YarnWorkspace {
     /// Supply the directory containing `package.json`. Relative paths start
-    /// at the AppHost's working directory.
+    /// at the Host's working directory.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -54,7 +54,7 @@ impl YarnWorkspace {
 
     fn register<'a>(
         self,
-        host: &'a mut AppHost,
+        builder: &'a mut ResourceBuilder,
         name: String,
         verb: &str,
         target: String,
@@ -115,7 +115,7 @@ impl YarnWorkspace {
                 )
             })?;
             let mut process =
-                host.add_process(name, if cfg!(windows) { "node.exe" } else { "node" });
+                builder.add_process(name, if cfg!(windows) { "node.exe" } else { "node" });
             process.arg("--").arg(script);
             process
         } else {
@@ -128,7 +128,7 @@ impl YarnWorkspace {
                     executable.display()
                 ),
             };
-            host.add_process(name, executable)
+            builder.add_process(name, executable)
         };
         resource.cwd(root);
         // Classic consumes one separator in each Yarn invocation. Keep flags
@@ -195,7 +195,7 @@ impl<P: Into<PathBuf>> From<P> for YarnWorkspace {
     }
 }
 
-/// Import this trait to add Yarn workloads to an AppHost.
+/// Import this trait to add Yarn workloads to a [ResourceBuilder].
 pub trait YarnAppExt {
     /// Run a package script with `yarn run`. Append script arguments with `.arg()`.
     fn add_yarn_script(
@@ -217,7 +217,7 @@ pub trait YarnAppExt {
     ) -> Result<Resource<'_, Process>>;
 }
 
-impl YarnAppExt for AppHost {
+impl YarnAppExt for ResourceBuilder {
     fn add_yarn_script(
         &mut self,
         name: impl Into<String>,
@@ -245,7 +245,7 @@ impl YarnAppExt for AppHost {
 mod tests {
     use super::*;
     use std::fs;
-    use tanzanite_core::ResourceKindSpec;
+    use tanzanite::ResourceKindSpec;
 
     fn project() -> tempfile::TempDir {
         let dir = tempfile::Builder::new()
@@ -262,7 +262,7 @@ mod tests {
         let workspace = YarnWorkspace::new(dir.path())
             .package("@scope/web")
             .executable("tools/custom yarn.exe");
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         host.add_yarn_script("web", workspace, "--dev server")
             .unwrap()
             .arg("--version")
@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn project_exec_uses_yarn_without_a_workspace_selector() {
         let dir = project();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         let workspace = YarnWorkspace::from(dir.path());
         #[cfg(windows)]
         let workspace = workspace.executable("yarn.exe");
@@ -321,7 +321,7 @@ mod tests {
         let dir = project();
         let cli = Path::new("tools/yarn cli.cjs");
         let workspace = YarnWorkspace::new(dir.path()).executable(cli);
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         host.add_yarn_exec("tool", workspace, "./tools/check")
             .unwrap()
             .arg("$HOME");
@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn invalid_inputs_leave_the_host_unmodified() {
         let dir = project();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         assert!(host
             .add_yarn_exec("tool", dir.path(), "echo && exit")
             .is_err());

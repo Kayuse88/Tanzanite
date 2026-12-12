@@ -1,0 +1,34 @@
+[package]
+name = "tanzanite"
+version.workspace = true
+edition.workspace = true
+description = "Build Tanzanite application models and extend them with new resources"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+cargo = ["dep:serde_json", "dep:sha2", "dep:tokio"]
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+tokio = { version = "1", features = ["io-util", "process"], optional = true }
+
+[[test]]
+name = "build"
+required-features = ["cargo"]
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }

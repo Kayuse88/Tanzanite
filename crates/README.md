@@ -1,0 +1,86 @@
+# Tanzanite
+
+Tanzanite runs local services from a Rust program called a *Host*. Define processes, containers, ports, and startup dependencies in Rust. Use the `tanzanite` CLI to run the Host, inspect assigned addresses, and stream logs.
+
+## Install the CLI
+
+```sh
+cargo install tanzanite-cli --locked
+tanzanite --version
+```
+
+To run a Host, the Cargo installation requires Microsoft Developer Control Plane (DCP) **0.27.3**. Put `dcp` on your `PATH` or set `TANZANITE_DCP_PATH` to its absolute path. The [platform packages](https://github.com/Kayuse88/Tanzanite#build-a-release-package) bundle DCP and its helpers.
+
+## Run your first Host
+
+With stable Rust and DCP installed, create a new project.
+
+```sh
+cargo new host
+cd host
+cargo add tanzanite-host@0.2 anyhow
+cargo add tokio@1 --features macros,rt-multi-thread
+```
+
+Replace `src/main.rs` with this one-off task. It runs the Rust compiler's version check and exits when the command finishes.
+
+```rust
+use tanzanite_host::Host;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let mut host = Host::new();
+    host.add_process("rust-version", "rustc")
+        .arg("--version")
+        .run_to_completion();
+    host.run().await
+}
+```
+
+Run `tanzanite run` in the project directory. For a long-running service, try [Hello HTTP](https://github.com/Kayuse88/Tanzanite/tree/main/examples/hello-http) and use `tanzanite ps` and `tanzanite logs web` from another terminal.
+
+## Choose an integration
+
+Add the crates you need alongside `tanzanite-host`. Keep the Host and its integrations on the same release line, for example `cargo add tanzanite-rust@0.2`.
+
+| Crate | What it runs |
+| --- | --- |
+| `tanzanite-rust` | Binaries built from Cargo projects |
+| `tanzanite-javascript` | Node.js files and package scripts |
+| `tanzanite-python` | Python files and modules |
+| `tanzanite-bun`, `tanzanite-pnpm`, `tanzanite-yarn` | Package scripts and workspace commands |
+| `tanzanite-turbo` | Turborepo builds and development servers |
+
+For more examples, see the [project guide](https://github.com/Kayuse88/Tanzanite#readme).
+
+## Build an integration
+
+Depend on `tanzanite` for the application model and implement an extension trait on `tanzanite::ResourceBuilder`. A `tanzanite_host::Host` gives you access to those methods and runs the application through DCP. Enable the optional `cargo` feature on `tanzanite` if your integration builds Cargo projects.
+
+## Upgrade from 0.1
+
+Replace `tanzanite-apphost` with `tanzanite-host` and update `use tanzanite_apphost::AppHost` to `use tanzanite_host::Host`. Change `AppHost::new()` to `Host::new()` and update the CLI and your integrations to 0.2. The CLI recognizes both `host/` and the older `apphost/` directory.
+
+## License
+
+MIT License
+
+Copyright (c) 2026 Yunseok Kang
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

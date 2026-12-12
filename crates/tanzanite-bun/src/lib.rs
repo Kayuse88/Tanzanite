@@ -1,10 +1,10 @@
-//! Register Bun package scripts and installed executables with a Tanzanite AppHost.
+//! Register Bun package scripts and installed executables with a Tanzanite Host.
 //!
 //! ```no_run
-//! use tanzanite_apphost::AppHost;
+//! use tanzanite::ResourceBuilder;
 //! use tanzanite_bun::{BunAppExt, BunWorkspace};
 //!
-//! let mut app = AppHost::new();
+//! let mut app = ResourceBuilder::new();
 //! let web = BunWorkspace::new("../workspace").filter("@acme/web");
 //! app.add_bun_script("web", web, "dev")?.listen_tcp("http", "PORT");
 //! app.add_bun_exec("lint", "../workspace/packages/web", "eslint")?
@@ -16,7 +16,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
-use tanzanite_apphost::{AppHost, Process, Resource};
+use tanzanite::{Process, Resource, ResourceBuilder};
 
 /// The package directory and optional workspace selectors for a Bun command.
 #[derive(Clone, Debug)]
@@ -28,7 +28,7 @@ pub struct BunWorkspace {
 
 impl BunWorkspace {
     /// Use the directory containing `package.json`. Relative paths start at
-    /// the AppHost's working directory.
+    /// the Host's working directory.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -51,7 +51,7 @@ impl BunWorkspace {
 
     fn process<'a>(
         &self,
-        host: &'a mut AppHost,
+        builder: &'a mut ResourceBuilder,
         name: String,
         target: &str,
     ) -> Result<Resource<'a, Process>> {
@@ -101,7 +101,7 @@ impl BunWorkspace {
                 executable.display()
             ),
         };
-        let mut process = host.add_process(name, executable);
+        let mut process = builder.add_process(name, executable);
         process.cwd(root);
         Ok(process)
     }
@@ -113,7 +113,7 @@ impl<P: Into<PathBuf>> From<P> for BunWorkspace {
     }
 }
 
-/// Import this trait to add Bun workloads to an AppHost.
+/// Import this trait to add Bun workloads to a [ResourceBuilder].
 pub trait BunAppExt {
     /// Run a script with `bun run` in the package directory or in the workspaces
     /// selected by `filter`. Append script arguments with `.arg()`.
@@ -134,7 +134,7 @@ pub trait BunAppExt {
     ) -> Result<Resource<'_, Process>>;
 }
 
-impl BunAppExt for AppHost {
+impl BunAppExt for ResourceBuilder {
     fn add_bun_script(
         &mut self,
         name: impl Into<String>,
@@ -190,7 +190,7 @@ impl BunAppExt for AppHost {
 mod tests {
     use super::*;
     use std::path::Path;
-    use tanzanite_core::ResourceKindSpec;
+    use tanzanite::ResourceKindSpec;
 
     fn package() -> tempfile::TempDir {
         let root = tempfile::Builder::new()
@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn script_registers_a_process_with_literal_filters_and_arguments() {
         let root = package();
-        let mut app = AppHost::new();
+        let mut app = ResourceBuilder::new();
         let packages = BunWorkspace::new(root.path())
             .filter("@acme/*")
             .filter("!./old api");
@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn exec_runs_an_installed_binary_in_the_package_directory() {
         let root = package();
-        let mut app = AppHost::new();
+        let mut app = ResourceBuilder::new();
         let project = BunWorkspace::new(root.path()).executable("tools/custom bun.exe");
         app.add_bun_exec("lint", project, "eslint")
             .unwrap()
@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn rejects_invalid_inputs_before_registering_a_process() {
         let root = package();
-        let mut app = AppHost::new();
+        let mut app = ResourceBuilder::new();
         let workspace = BunWorkspace::new(root.path());
         assert!(app
             .add_bun_exec("worker", workspace.clone().filter("api"), "tool")

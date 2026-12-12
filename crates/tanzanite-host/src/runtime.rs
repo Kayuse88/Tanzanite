@@ -1,0 +1,477 @@
+use std::env;
+use std::io;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::dcp::{DcpClient, DcpSession, DcpStartCancelled, Kind};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use futures_util::future;
+use tanzanite::{
+    AppModel, EndpointTarget, EnvValue, ResourceKindSpec, ResourceLifecycle, ResourceSpec,
+    SessionDescriptor,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::control::{router, Api, Registration};
+use crate::observe::Observation;
+use crate::Host;
+use tanzanite::service_name;
+
+pub(crate) async fn run(app: Host) -> Result<()> {
+    let run_id = match env::var("TANZANITE_RUN_ID") {
+        Ok(id) => Uuid::parse_str(&id).context("invalid TANZANITE_RUN_ID")?,
+        Err(_) => Uuid::new_v4(),
+    };
+    let current = env::current_dir()?;
+    let workspace = env::var_os("TANZANITE_WORKSPACE")
+        .map_or_else(|| current.clone(), PathBuf::from)
+        .canonicalize()?;
+    let deadline = env::var("TANZANITE_RESOURCE_TIMEOUT_SECS")
+        .ok()
+        .map(|s| s.parse::<u64>())
+        .transpose()
+        .context("invalid resource startup timeout")?
+        .unwrap_or(120);
+    ensure!(deadline > 0, "resource startup timeout must be positive");
+
+    let stop = CancellationToken::new();
+    let mut signals = signals(stop.clone())?;
+    let model = tokio::select! {
+        biased;
+        _ = stop.cancelled() => return Ok(()),
+        result = prepare(app, &current) => result?,
+    };
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let descriptor = SessionDescriptor {
+        run_id: run_id.to_string(),
+        workspace,
+        address: listener.local_addr()?,
+        token: Uuid::new_v4().to_string(),
+        pid: std::process::id(),
+    };
+    let mut directory_builder = tempfile::Builder::new();
+    directory_builder.prefix("tanzanite-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        directory_builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let directory = directory_builder.tempdir()?;
+    let needs_containers = model
+        .resources
+        .iter()
+        .any(|r| matches!(r.kind, ResourceKindSpec::Container { .. }));
+    let mut dcp = match DcpSession::start_cancelable(
+        &directory.path().join("dcp"),
+        needs_containers,
+        stop.cancelled(),
+    )
+    .await
+    {
+        Ok(session) => session,
+        Err(error) if error.is::<DcpStartCancelled>() => return Ok(()),
+        Err(error) => {
+            if directory.path().join("dcp.log").is_file() {
+                let path = directory.keep().join("dcp.log");
+                return Err(error.context(format!("DCP diagnostics at {}", path.display())));
+            }
+            return Err(error);
+        }
+    };
+    let client = dcp.client();
+    let mut registration = None;
+    let observed = Arc::new(Observation::default());
+    let model = Arc::new(model);
+
+    let execution = async {
+        let _watches = observed.start(&client, &model);
+        let api = Api {
+            client: client.clone(),
+            model: model.clone(),
+            observed: observed.clone(),
+            stop: stop.clone(),
+        };
+        let router = router(api, &descriptor.token);
+        registration = Some(Registration::publish(&descriptor)?);
+        eprintln!("Tanzanite session {run_id}");
+        let server = async {
+            axum::serve(listener, router)
+                .await
+                .context("Host control server stopped")
+        };
+        let workload = async {
+            launch(
+                &model,
+                &client,
+                &observed,
+                &current,
+                Duration::from_secs(deadline),
+            )
+            .await?;
+            if model
+                .resources
+                .iter()
+                .all(|r| r.lifecycle == ResourceLifecycle::StartupTask)
+            {
+                return Ok(());
+            }
+            eprintln!("Application ready");
+            future::pending::<Result<()>>().await
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Ok(()),
+            result = workload => result,
+            result = server => result,
+            result = monitor(&mut dcp) => result,
+            signal = signals.join_next() => match signal {
+                Some(Ok(Ok(()))) => Ok(()),
+                Some(Ok(Err(error))) => Err(error),
+                Some(Err(error)) => Err(error.into()),
+                None => Err(anyhow!("shutdown signal handlers stopped")),
+            }
+        }
+    }
+    .await;
+
+    stop.cancel();
+    let cleanup = dcp.shutdown().await;
+    drop(registration);
+    if let Err(error) = cleanup {
+        let path = directory.keep();
+        let message = format!(
+            "DCP cleanup could not be confirmed: {error:#}; session directory {}",
+            path.display()
+        );
+        return match execution {
+            Ok(()) => Err(anyhow!(message)),
+            Err(original) => Err(anyhow!("{original:#}\n{message}")),
+        };
+    }
+    if execution.is_err() && directory.path().join("dcp.log").is_file() {
+        let path = directory.keep().join("dcp.log");
+        return execution.context(format!(
+            "session failed; DCP diagnostics at {}",
+            path.display()
+        ));
+    }
+    execution
+}
+
+async fn prepare(host: Host, current: &Path) -> Result<AppModel> {
+    let (mut model, mut preparations) = host.builder.into_parts();
+    let jobs = model.resources.iter_mut().filter_map(|resource| {
+        let ResourceKindSpec::Process { program, cwd, .. } = &mut resource.kind else {
+            return None;
+        };
+        let preparation = preparations.remove(&resource.name)?;
+        let name = &resource.name;
+        Some(async move {
+            let artifact = preparation
+                .await
+                .with_context(|| format!("preparing process '{name}'"))?;
+            let directory = cwd
+                .as_ref()
+                .map_or_else(|| current.to_owned(), |path| current.join(path));
+            *program = resolve_program(&directory.join(artifact), &directory)
+                .with_context(|| format!("resolving prepared executable for process '{name}'"))?;
+            Ok::<(), anyhow::Error>(())
+        })
+    });
+    future::try_join_all(jobs).await?;
+    Ok(model)
+}
+
+async fn monitor(session: &mut DcpSession) -> Result<()> {
+    loop {
+        if let Some(status) = session.try_exit()? {
+            bail!("DCP exited unexpectedly ({status})");
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn signals(stop: CancellationToken) -> Result<tokio::task::JoinSet<Result<()>>> {
+    let mut tasks = tokio::task::JoinSet::new();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        for kind in [SignalKind::interrupt(), SignalKind::terminate()] {
+            let mut signal = signal(kind)?;
+            let stop = stop.clone();
+            tasks.spawn(async move {
+                signal.recv().await.context("signal stream closed")?;
+                stop.cancel();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let stop = stop.clone();
+        tasks.spawn(async move {
+            tokio::signal::ctrl_c().await?;
+            stop.cancel();
+            Ok(())
+        });
+    }
+    if env::var("TANZANITE_CLI_PARENT").as_deref() == Ok("1") {
+        // A blocking stdin read on the Tokio blocking pool prevents runtime shutdown
+        // when Host exits before the parent closes the pipe.
+        std::thread::Builder::new()
+            .name("tanzanite-parent".into())
+            .spawn(move || {
+                let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+                stop.cancel();
+            })?;
+    }
+    Ok(tasks)
+}
+
+async fn launch(
+    model: &AppModel,
+    client: &DcpClient,
+    observed: &Observation,
+    current: &Path,
+    deadline: Duration,
+) -> Result<()> {
+    for task in model
+        .resources
+        .iter()
+        .filter(|r| r.lifecycle == ResourceLifecycle::StartupTask)
+    {
+        eprintln!("Running startup task '{}'", task.name);
+        launch_one(task, client, observed, current)
+            .await
+            .with_context(|| format!("running startup task '{}'", task.name))?;
+    }
+    let services = model
+        .resources
+        .iter()
+        .flat_map(|r| r.endpoints.iter().map(|e| service_name(&r.name, &e.name)))
+        .collect::<Vec<_>>();
+    timeout(
+        deadline,
+        future::try_join_all(services.iter().map(|name| client.create_service(name))),
+    )
+    .await
+    .context("timed out creating DCP services")??;
+    future::try_join_all(
+        model
+            .resources
+            .iter()
+            .filter(|r| r.lifecycle == ResourceLifecycle::Service)
+            .map(|r| async move {
+                timeout(deadline, launch_one(r, client, observed, current))
+                    .await
+                    .with_context(|| format!("timed out starting resource '{}'", r.name))?
+                    .with_context(|| format!("starting resource '{}'", r.name))
+            }),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn launch_one(
+    spec: &ResourceSpec,
+    client: &DcpClient,
+    observed: &Observation,
+    current: &Path,
+) -> Result<()> {
+    for reference in &spec.wait_for {
+        let service = service_name(&reference.resource, &reference.endpoint);
+        loop {
+            if let Some(addr) = observed.back(&service)? {
+                if matches!(
+                    timeout(Duration::from_secs(1), TcpStream::connect(addr)).await,
+                    Ok(Ok(_))
+                ) {
+                    break;
+                }
+            }
+            observed.change_or_tick().await;
+        }
+    }
+    let mut env_vars = Vec::with_capacity(spec.env.len());
+    for (key, value) in &spec.env {
+        let value = match value {
+            EnvValue::Literal(value) => value.clone(),
+            EnvValue::Address(e) => {
+                let service = service_name(&e.resource, &e.endpoint);
+                loop {
+                    if let Some(addr) = observed.front(&service)? {
+                        break addr.to_string();
+                    }
+                    observed.change_or_tick().await;
+                }
+            }
+        };
+        env_vars.push((key.clone(), value));
+    }
+    match &spec.kind {
+        ResourceKindSpec::Container { image } => {
+            let ports = spec
+                .endpoints
+                .iter()
+                .map(|e| match e.target {
+                    EndpointTarget::Fixed(port) => Ok((service_name(&spec.name, &e.name), port)),
+                    EndpointTarget::Dynamic { .. } => bail!("container target ports must be fixed"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            client
+                .create_container(&spec.name, image, &ports, &env_vars)
+                .await?
+        }
+        ResourceKindSpec::Process { program, args, cwd } => {
+            let ports = spec
+                .endpoints
+                .iter()
+                .map(|e| (service_name(&spec.name, &e.name), e.target.clone()))
+                .collect::<Vec<_>>();
+            let cwd = cwd
+                .as_ref()
+                .map_or_else(|| current.to_owned(), |path| current.join(path));
+            let program = resolve_program(program, &cwd)?;
+            client
+                .create_executable(&spec.name, &program, args, &cwd, &env_vars, &ports)
+                .await?;
+        }
+    }
+    if spec.lifecycle == ResourceLifecycle::StartupTask {
+        let result = loop {
+            match observed.task_finished(&spec.name) {
+                Ok(false) => observed.change_or_tick().await,
+                result => break result,
+            }
+        };
+        // DCP removes console logs during cleanup, including on a build-only run.
+        for source in ["stdout", "stderr"] {
+            if let Err(error) = print_task_output(client, &spec.name, source).await {
+                eprintln!("Reading {} {source}: {error:#}", spec.name);
+            }
+        }
+        return result.map(|_| ());
+    }
+    loop {
+        let status = observed.status(spec)?;
+        match status.state.to_ascii_lowercase().as_str() {
+            "running" if status.endpoints.len() == spec.endpoints.len() => return Ok(()),
+            "failedtostart" | "failed" | "finished" | "exited" | "terminated" | "notfound"
+            | "unknown" => bail!(
+                "{}: {}",
+                status.state,
+                status
+                    .message
+                    .as_deref()
+                    .unwrap_or("resource exited before becoming ready")
+            ),
+            _ => observed.change_or_tick().await,
+        }
+    }
+}
+
+async fn print_task_output(client: &DcpClient, name: &str, source: &str) -> Result<()> {
+    let mut response = client.log(Kind::Executable, name, source, false).await?;
+    let mut stderr = tokio::io::stderr();
+    while let Some(chunk) = response.chunk().await? {
+        stderr.write_all(&chunk).await?;
+    }
+    Ok(())
+}
+
+fn resolve_program(program: &Path, cwd: &Path) -> Result<PathBuf> {
+    let explicit = program.components().count() != 1 || program.is_absolute();
+    let dirs = if explicit {
+        vec![cwd.to_owned()]
+    } else {
+        env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .map(|dir| cwd.join(dir))
+            .collect()
+    };
+    for dir in dirs {
+        let candidate = dir.join(program);
+        if executable_file(&candidate) {
+            // Keep the invocation path. Symlinks can select the program's behavior
+            // (e.g. a virtualenv Python or one command of a multicall binary).
+            return Ok(candidate);
+        }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            for ext in env::var("PATHEXT")
+                .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+                .split(';')
+            {
+                let candidate = candidate.with_extension(ext.trim_start_matches('.'));
+                if executable_file(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    bail!(
+        "executable '{}' not found or not executable (working directory {})",
+        program.display(),
+        cwd.display()
+    )
+}
+
+fn executable_file(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn relative_artifact_uses_working_directory_and_keeps_process_configuration() {
+        let executable = std::env::current_exe().unwrap();
+        let file = PathBuf::from(executable.file_name().unwrap());
+        let mut app = Host::new();
+        app.add_process_with("web", "input.manifest", async move { Ok(file) })
+            .cwd(executable.parent().unwrap())
+            .arg("--serve")
+            .listen_tcp("http", "PORT");
+        let model = prepare(app, &std::env::current_dir().unwrap())
+            .await
+            .unwrap();
+        let spec = &model.resources[0];
+        let ResourceKindSpec::Process { program, args, .. } = &spec.kind else {
+            panic!("expected process")
+        };
+        assert_eq!(program, &executable);
+        assert_eq!(args, &["--serve"]);
+        assert_eq!(spec.endpoints[0].name, "http");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_invocation_path_of_symlinked_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let alias = dir.path().join("custom-shell");
+        std::os::unix::fs::symlink("/bin/sh", &alias).unwrap();
+        let resolved = resolve_program(Path::new("./custom-shell"), dir.path()).unwrap();
+        assert_eq!(resolved, alias);
+    }
+}

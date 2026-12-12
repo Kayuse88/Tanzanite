@@ -2,7 +2,12 @@
 name = "tanzanite-rust"
 version.workspace = true
 edition.workspace = true
+description = "Build and run Rust services from Cargo projects in a Tanzanite Host"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-tanzanite-apphost = { path = "../tanzanite-apphost" }
-tanzanite-cargo = { path = "../tanzanite-cargo" }
+tanzanite = { workspace = true, features = ["cargo"] }

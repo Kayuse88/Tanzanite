@@ -1,73 +1,139 @@
 use std::fs;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
 
-#[test]
-fn runs_default_apphost_from_cargo_artifacts_and_returns_its_status() {
+fn workspace(members: &[&str]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir_all(dir.path().join("apphost/src/bin")).unwrap();
-    for name in ["sdk", "integration"] {
-        fs::create_dir_all(dir.path().join(name).join("src")).unwrap();
-        fs::write(dir.path().join(name).join("src/lib.rs"), "").unwrap();
-    }
-    fs::write(
-        dir.path().join("sdk/Cargo.toml"),
-        "[package]\nname='tanzanite-apphost'\nversion='0.1.0'\nedition='2021'",
-    )
-    .unwrap();
-    fs::write(dir.path().join("integration/Cargo.toml"),
-        "[package]\nname='tanzanite-rust'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ntanzanite-apphost={path='../sdk'}").unwrap();
     fs::write(
         dir.path().join("Cargo.toml"),
-        "[workspace]\nmembers=[\"apphost\",\"sdk\",\"integration\"]\nresolver=\"2\"",
+        format!("[workspace]\nmembers={members:?}\nresolver='2'"),
     )
     .unwrap();
+    dir
+}
+
+fn write_package(
+    root: &Path,
+    directory: &str,
+    name: &str,
+    settings: &str,
+    source: &str,
+    code: &str,
+) {
+    let path = root.join(directory);
+    let source = path.join("src").join(source);
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
     fs::write(
-        dir.path().join("apphost/Cargo.toml"),
-        r#"
-[package]
-name = "fixture"
-version = "0.1.0"
-edition = "2021"
-default-run = "host"
-[dependencies]
-tanzanite-apphost = { path = "../sdk" }
-"#,
+        path.join("Cargo.toml"),
+        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{settings}"),
     )
     .unwrap();
-    fs::write(
-        dir.path().join("apphost/src/bin/service.rs"),
-        "fn main() {}",
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("apphost/src/bin/host.rs"),
-        r#"
+    fs::write(source, code).unwrap();
+}
+
+fn run(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tanzanite"))
+        .arg("run")
+        .args(args)
+        .env("CARGO_TARGET_DIR", root.join("build elsewhere"))
+        .current_dir(root)
+        .output()
+        .unwrap()
+}
+
+fn assert_exit(output: Output, code: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn runs_default_host_from_cargo_artifacts_and_returns_its_status() {
+    for name in ["host", "apphost"] {
+        let dir = workspace(&[name, "sdk", "integration"]);
+        let root = dir.path();
+        let sdk = format!("tanzanite-{name}");
+        let dependency = format!("[dependencies]\n{sdk}={{path='../sdk'}}");
+        write_package(root, "sdk", &sdk, "", "lib.rs", "");
+        write_package(
+            root,
+            "integration",
+            "tanzanite-rust",
+            &dependency,
+            "lib.rs",
+            "",
+        );
+        write_package(
+            root,
+            name,
+            "fixture",
+            &format!("default-run='launcher'\n{dependency}"),
+            "bin/launcher.rs",
+            r#"
 fn main() {
     let sibling = std::env::current_exe().unwrap()
         .with_file_name(format!("service{}", std::env::consts::EXE_SUFFIX));
     assert!(sibling.is_file());
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
     let workspace = std::path::PathBuf::from(std::env::var_os("TANZANITE_WORKSPACE").unwrap());
-    assert_eq!(std::env::current_dir().unwrap().canonicalize().unwrap(), workspace.join("apphost"));
+    assert_eq!(cwd.parent(), Some(workspace.as_path()));
+    for key in ["TANZANITE_HOST_DIR", "TANZANITE_APPHOST_DIR"] {
+        assert_eq!(std::path::PathBuf::from(std::env::var_os(key).unwrap()).canonicalize().unwrap(), cwd);
+    }
     assert_eq!(std::env::var("TANZANITE_CLI_PARENT").unwrap(), "1");
     std::process::exit(23);
 }
 "#,
-    )
-    .unwrap();
-    // Both the conventional apphost/ location and virtual workspace discovery
-    // must find the executable even with an integration library using the SDK.
-    for args in [vec!["run"], vec!["run", "--manifest-path", "Cargo.toml"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_tanzanite"))
-            .args(args)
-            .env("CARGO_TARGET_DIR", dir.path().join("build elsewhere"))
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(23),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
         );
+        fs::write(root.join(name).join("src/bin/service.rs"), "fn main() {}").unwrap();
+
+        // Both the conventional directory and SDK-based discovery must ignore
+        // the integration library, even though it depends on the same SDK.
+        assert_exit(run(root, &[]), 23);
+        assert_exit(run(root, &["--manifest-path", "Cargo.toml"]), 23);
     }
+}
+
+#[test]
+fn prefers_sdk_dependency_over_an_unrelated_host_binary_unless_explicit() {
+    let dir = workspace(&["launcher", "host", "sdk"]);
+    let root = dir.path();
+    write_package(root, "sdk", "tanzanite-host", "", "lib.rs", "");
+    write_package(root, "host", "host", "", "main.rs", "fn main() {}");
+    write_package(
+        root,
+        "launcher",
+        "launcher",
+        "[dependencies]\ntanzanite-host={path='../sdk'}",
+        "main.rs",
+        "fn main() { std::process::exit(23); }",
+    );
+    assert_exit(run(root, &[]), 23);
+    assert_exit(run(root, &["--manifest-path", "Cargo.toml"]), 23);
+    assert_exit(run(root, &["--manifest-path", "host/Cargo.toml"]), 0);
+}
+
+#[test]
+fn recognizes_both_package_names_and_rejects_ambiguous_workspaces() {
+    for name in ["host", "apphost"] {
+        let dir = workspace(&["launcher"]);
+        write_package(dir.path(), "launcher", name, "", "main.rs", "fn main() {}");
+        assert_exit(run(dir.path(), &[]), 0);
+    }
+
+    let dir = workspace(&["host", "apphost"]);
+    for name in ["host", "apphost"] {
+        write_package(dir.path(), name, name, "", "main.rs", "fn main() {}");
+    }
+    let output = run(dir.path(), &[]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("several Hosts") && error.contains("--manifest-path"),
+        "{error}"
+    );
+    assert_exit(run(dir.path(), &["--manifest-path", "host/Cargo.toml"]), 0);
 }

@@ -2,11 +2,16 @@
 name = "tanzanite-bun"
 version.workspace = true
 edition.workspace = true
+description = "Run Bun scripts and executables in a Tanzanite Host"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 anyhow = "1"
-tanzanite-apphost = { path = "../tanzanite-apphost" }
+tanzanite.workspace = true
 
 [dev-dependencies]
-tanzanite-core = { path = "../tanzanite-core" }
 tempfile = "3"

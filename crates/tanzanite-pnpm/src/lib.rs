@@ -1,13 +1,13 @@
-//! Run package scripts and commands in a pnpm workspace with a Tanzanite AppHost.
+//! Run package scripts and commands in a pnpm workspace with a Tanzanite Host.
 //! Install dependencies once at the workspace root with `pnpm install --frozen-lockfile`.
 //! Processes registered here skip pnpm's per-command dependency check and automatic
 //! installation. Run the root install again after changing workspace dependencies.
 //!
 //! ```no_run
-//! use tanzanite_apphost::AppHost;
+//! use tanzanite::ResourceBuilder;
 //! use tanzanite_pnpm::{PnpmAppExt, PnpmWorkspace};
 //!
-//! let mut app = AppHost::new();
+//! let mut app = ResourceBuilder::new();
 //! let api = PnpmWorkspace::new("../workspace").filter("@acme/api");
 //! app.add_pnpm_script("api", api, "dev")?.listen_tcp("http", "PORT");
 //! app.add_pnpm_exec("jobs", "../workspace", "jobs")?.arg("--watch");
@@ -18,7 +18,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
-use tanzanite_apphost::{AppHost, Process, Resource};
+use tanzanite::{Process, Resource, ResourceBuilder};
 
 /// Select a workspace and, optionally, the packages in which pnpm runs a command.
 #[derive(Clone, Debug)]
@@ -30,7 +30,7 @@ pub struct PnpmWorkspace {
 
 impl PnpmWorkspace {
     /// The root must contain `pnpm-workspace.yaml`. Relative paths start at the
-    /// AppHost's working directory.
+    /// Host's working directory.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -55,7 +55,7 @@ impl PnpmWorkspace {
 
     fn register<'a>(
         self,
-        host: &'a mut AppHost,
+        builder: &'a mut ResourceBuilder,
         name: String,
         verb: &str,
         target: String,
@@ -113,7 +113,7 @@ impl PnpmWorkspace {
             Some(ext) if ext.eq_ignore_ascii_case("exe") => executable,
             _ => anyhow::bail!("pnpm for '{name}' requires a native Windows .exe (e.g. pnpm.exe); cannot launch {}", executable.display()),
         };
-        let mut resource = host.add_process(name, executable);
+        let mut resource = builder.add_process(name, executable);
         // Package scripts can launch another pnpm. Carry the setting into that process too.
         resource
             .cwd(root)
@@ -142,7 +142,7 @@ impl<P: Into<PathBuf>> From<P> for PnpmWorkspace {
     }
 }
 
-/// Import this trait to add pnpm workloads to an AppHost.
+/// Import this trait to add pnpm workloads to a [ResourceBuilder].
 pub trait PnpmAppExt {
     /// Run a package script. With no filters pnpm runs in the workspace root.
     /// Append individual script arguments with `.arg()`.
@@ -163,7 +163,7 @@ pub trait PnpmAppExt {
     ) -> Result<Resource<'_, Process>>;
 }
 
-impl PnpmAppExt for AppHost {
+impl PnpmAppExt for ResourceBuilder {
     fn add_pnpm_script(
         &mut self,
         name: impl Into<String>,
@@ -191,7 +191,7 @@ impl PnpmAppExt for AppHost {
 mod tests {
     use super::*;
     use std::path::Path;
-    use tanzanite_core::{EnvValue, ResourceKindSpec};
+    use tanzanite::{EnvValue, ResourceKindSpec};
 
     fn workspace() -> tempfile::TempDir {
         let dir = tempfile::Builder::new()
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn script_preserves_filter_order_and_literal_user_arguments() {
         let root = workspace();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         host.add_pnpm_script(
             "web",
             PnpmWorkspace::new(root.path())
@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn exec_uses_workspace_binary_search_and_preserves_command_flags() {
         let root = workspace();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         host.add_pnpm_exec(
             "worker",
             PnpmWorkspace::new(root.path()).executable("tools/custom pnpm.exe"),
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn path_shorthand_and_script_name_beginning_with_a_dash() {
         let root = workspace();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         host.add_pnpm_script("worker", root.path(), "--help")
             .unwrap()
             .arg("--quiet");
@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn rejects_nul_in_command_targets_and_filters_before_registration() {
         let root = workspace();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         let err = host
             .add_pnpm_exec("web", root.path(), "tool\0arg")
             .err()
@@ -306,7 +306,7 @@ mod tests {
         let root = workspace();
         let sub = root.path().join("sub");
         fs::create_dir(&sub).unwrap();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         let missing = host.add_pnpm_script("web", &sub, "dev").err().unwrap();
         assert!(missing.to_string().contains("pnpm-workspace.yaml"));
         fs::create_dir(sub.join("pnpm-workspace.yaml")).unwrap();
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn rejects_shell_shims() {
         let root = workspace();
-        let mut host = AppHost::new();
+        let mut host = ResourceBuilder::new();
         let err = host
             .add_pnpm_exec(
                 "web",

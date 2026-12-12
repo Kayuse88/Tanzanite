@@ -1,8 +1,21 @@
 # Tanzanite
 
-Tanzanite runs local development services from a Rust program called an *AppHost*. In the AppHost, you describe which processes and containers to start, which ports they need, and which services must be ready first. The CLI builds the AppHost and starts a Microsoft Developer Control Plane (DCP) session. From a second terminal, you can inspect the assigned addresses and stream each service's logs.
+Tanzanite runs local development services from a Rust program called a *Host*. In the Host, you describe which processes and containers to start, which ports they need, and which services must be ready first. The CLI builds and runs the Host, which starts a Microsoft Developer Control Plane (DCP) session. From a second terminal, you can inspect the assigned addresses and stream each service's logs.
 
-For example, a Rust API can wait for Redis and receive its connection address through an environment variable. A process-only AppHost can also run a single HTTP server, as in the walkthrough below.
+For example, a Rust API can wait for Redis and receive its connection address through an environment variable. A process-only Host can also run a single HTTP server, as in the walkthrough below.
+
+## Install from crates.io
+
+```sh
+cargo install tanzanite-cli --locked
+tanzanite --version
+```
+
+The Cargo installation requires Microsoft Developer Control Plane (DCP) **0.27.3** to run a Host. Put `dcp` on your `PATH` or set `TANZANITE_DCP_PATH` to its absolute path. To get the CLI and DCP together, use a [platform package](#run-a-packaged-release).
+
+Follow the [standalone Host walkthrough](crates/README.md#run-your-first-host) to start a new project. From a checkout, you can run the HTTP example with `tanzanite run --manifest-path examples/hello-http/Cargo.toml`.
+
+For existing projects, follow the [0.1 migration steps](crates/README.md#upgrade-from-01). The CLI recognizes both `host/Cargo.toml` and `apphost/Cargo.toml`. Use `--manifest-path` to select a specific Host in a workspace with multiple candidates.
 
 ## Run a packaged release
 
@@ -17,7 +30,7 @@ tar -xzf dist/tanzanite-aarch64-apple-darwin.tar.gz -C target/tanzanite-bin
 ./target/tanzanite-bin/tanzanite run --manifest-path examples/hello-http/Cargo.toml
 ```
 
-Leave the AppHost running. In a second terminal at the repository root, list the resources.
+Leave the Host running. In a second terminal at the repository root, list the resources.
 
 ```sh
 ./target/tanzanite-bin/tanzanite ps
@@ -32,46 +45,46 @@ curl http://127.0.0.1:51342/
 
 The response is `Hello from Tanzanite!`, and the server logs show `GET /`. Use `logs web --follow` to stream new output. If you have several runs in the workspace, pass `--run <id>` to `ps` or `logs`. Press Ctrl+C in the first terminal to stop the session and its resources.
 
-## Define an AppHost
+## Define a Host
 
-An AppHost is a Rust binary that depends on `tanzanite-apphost`. Use `add_process()` to register an executable and `add_container()` to register a container image. To register a Cargo project, add the `tanzanite-rust` dependency and import `RustAppExt`. This AppHost starts Redis and waits for it to accept connections before launching the API.
+A Host is a Rust binary that depends on `tanzanite-host`. Use `add_process()` to register an executable and `add_container()` to register a container image. To register a Cargo project, add the `tanzanite-rust` dependency and import `RustAppExt`. This Host starts Redis and waits for it to accept connections before launching the API.
 
 ```rust
 use anyhow::Result;
-use tanzanite_apphost::AppHost;
+use tanzanite_host::Host;
 use tanzanite_rust::RustAppExt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut app = AppHost::new();
-    let redis = app
+    let mut host = Host::new();
+    let redis = host
         .add_container("cache", "redis:7")
         .tcp("redis", 6379)
         .endpoint("redis");
-    app.add_rust_app("api", "../api/Cargo.toml")
+    host.add_rust_app("api", "../api/Cargo.toml")
         .listen_tcp("http", "PORT")
         .env("REDIS_ADDR", redis.address())
         .wait_for_tcp(redis);
-    app.run().await
+    host.run().await
 }
 ```
 
-With Docker or Podman running, launch this example using `tanzanite run --manifest-path examples/redis-api/apphost/Cargo.toml` from the repository root. Run `tanzanite ps` to find the API's `http` address. A request to `/ping` at that address returns `PONG` from Redis. [Redis API example](examples/redis-api)
+With Docker or Podman running, launch this example using `tanzanite run --manifest-path examples/redis-api/host/Cargo.toml` from the repository root. Run `tanzanite ps` to find the API's `http` address. A request to `/ping` at that address returns `PONG` from Redis. [Redis API example](examples/redis-api)
 
-`tanzanite run` builds and launches the AppHost. Before starting DCP, the AppHost builds the projects registered with `add_rust_app()`. DCP launches the executable reported by Cargo directly, so `tanzanite ps` shows the service process PID. The AppHost resolves manifest paths relative to its working directory. By default, each service runs in the directory containing its manifest. To select a workspace member or binary, use an expression such as `app.add_rust_app("jobs", tanzanite_rust::RustApp::new("../Cargo.toml").package("backend").bin("worker"))`.
+`tanzanite run` builds and launches the Host. Before starting DCP, the Host builds the projects registered with `add_rust_app()`. DCP launches the executable reported by Cargo directly, so `tanzanite ps` shows the service process PID. The Host resolves manifest paths relative to its working directory. By default, each service runs in the directory containing its manifest. To select a workspace member or binary, use an expression such as `host.add_rust_app("jobs", tanzanite_rust::RustApp::new("../Cargo.toml").package("backend").bin("worker"))`.
 
 The number in `.tcp(name, port)` is the **target port** on which the service listens. DCP assigns a separate loopback address and host port for clients. When you use `.listen_tcp("http", "PORT")` for a local process, DCP also assigns its listening port and passes it to the process as `PORT`. The call `.env(key, endpoint.address())` passes the address once it is available. The call `.wait_for_tcp(endpoint)` delays process registration until the backend accepts TCP connections. Currently, only host processes can receive endpoint address references through environment variables. You can pass `OTEL_SERVICE_NAME` and `OTEL_EXPORTER_OTLP_ENDPOINT` to instrumented services through the same `.env()` API.
 
 ### JavaScript apps
 
-Add `tanzanite-javascript` to the AppHost to run a Node.js file directly or run a script from a project's `package.json`. Project paths are relative to the AppHost working directory. Both methods support `.listen_tcp()`, `.env()`, `.arg()`, and `.wait_for_tcp()`.
+Add `tanzanite-javascript` to the Host to run a Node.js file directly or run a script from a project's `package.json`. Project paths are relative to the Host working directory. Both methods support `.listen_tcp()`, `.env()`, `.arg()`, and `.wait_for_tcp()`.
 
 ```rust
 use tanzanite_javascript::JavaScriptAppExt;
 
-app.add_node_app("api", "../api", "server.mjs")?
+host.add_node_app("api", "../api", "server.mjs")?
     .listen_tcp("http", "PORT");
-app.add_javascript_app("frontend", "../frontend", "dev")?
+host.add_javascript_app("frontend", "../frontend", "dev")?
     .listen_tcp("http", "PORT");
 ```
 
@@ -79,32 +92,32 @@ Both methods use `node` from `PATH`. When you run a Node.js file directly, `tanz
 
 #### Bun and Yarn
 
-Add `tanzanite-bun` or `tanzanite-yarn` to your AppHost dependencies to run package scripts with the project's package manager. Pass a directory containing `package.json` to run a script there, or select a workspace member as shown below. Install the project's dependencies before starting the AppHost.
+Add `tanzanite-bun` or `tanzanite-yarn` to your Host dependencies to run package scripts with the project's package manager. Pass a directory containing `package.json` to run a script there, or select a workspace member as shown below. Install the project's dependencies before starting the Host.
 
 ```rust
 use tanzanite_bun::{BunAppExt, BunWorkspace};
 use tanzanite_yarn::{YarnAppExt, YarnWorkspace};
 
 let web = BunWorkspace::new("../frontend").filter("@acme/web");
-app.add_bun_script("web", web, "dev")?.listen_tcp("http", "PORT");
+host.add_bun_script("web", web, "dev")?.listen_tcp("http", "PORT");
 
 let api = YarnWorkspace::new("../backend").package("@acme/api");
-app.add_yarn_script("api", api, "start")?.listen_tcp("http", "PORT");
+host.add_yarn_script("api", api, "start")?.listen_tcp("http", "PORT");
 ```
 
-- With **Bun**, chain `.filter()` calls to select packages by pattern. To run an installed binary, pass the package directory to `app.add_bun_exec("lint", "../frontend/packages/web", "eslint")?.arg(".")`. It uses `bun x --no-install`. [Bun workspace filters](https://bun.com/docs/pm/filter), [Bun executable options](https://bun.com/docs/pm/bunx)
+- With **Bun**, chain `.filter()` calls to select packages by pattern. To run an installed binary, pass the package directory to `host.add_bun_exec("lint", "../frontend/packages/web", "eslint")?.arg(".")`. It uses `bun x --no-install`. [Bun workspace filters](https://bun.com/docs/pm/filter), [Bun executable options](https://bun.com/docs/pm/bunx)
 - With **Yarn**, `.package()` selects one workspace by its exact package name for both `add_yarn_script()` and `add_yarn_exec()`. To run a project-pinned Yarn CLI, pass its path to `.executable()`, for example `.executable(".yarn/releases/yarn-4.10.3.cjs")`. [Yarn workspace commands](https://yarnpkg.com/cli/workspace)
 
 ### Python apps
 
-Add `tanzanite-python` to the AppHost dependencies and import `PythonAppExt`. Use `add_python_app()` to run a file or `add_python_module()` to run a module with `python -m`. Both methods run in the project directory and accept ports, environment variables, and arguments in the same way as other process resources.
+Add `tanzanite-python` to the Host dependencies and import `PythonAppExt`. Use `add_python_app()` to run a file or `add_python_module()` to run a module with `python -m`. Both methods run in the project directory and accept ports, environment variables, and arguments in the same way as other process resources.
 
 ```rust
 use tanzanite_python::PythonAppExt;
 
-app.add_python_app("api", "../api", "server.py")?
+host.add_python_app("api", "../api", "server.py")?
     .listen_tcp("http", "PORT");
-app.add_python_module("jobs", "../backend", "workers.jobs")?
+host.add_python_module("jobs", "../backend", "workers.jobs")?
     .arg("--once");
 ```
 
@@ -112,9 +125,9 @@ By default, Tanzanite uses the interpreter in the project's `.venv`. If no virtu
 
 ### Use pnpm and Turborepo in a monorepo
 
-`tanzanite-pnpm` and `tanzanite-turbo` are independent AppHost integrations. Add the crates you need. pnpm selects a package in a workspace and runs a command in it. For example, you can select a Python service and run it with `pnpm exec python3 server.py`. Turborepo uses the repository's task graph and cache. [pnpm filtering](https://pnpm.io/filtering), [Turborepo task configuration](https://turborepo.dev/docs/reference/configuration)
+`tanzanite-pnpm` and `tanzanite-turbo` are independent Host integrations. Add the crates you need. pnpm selects a package in a workspace and runs a command in it. For example, you can select a Python service and run it with `pnpm exec python3 server.py`. Turborepo uses the repository's task graph and cache. [pnpm filtering](https://pnpm.io/filtering), [Turborepo task configuration](https://turborepo.dev/docs/reference/configuration)
 
-| AppHost API | Purpose |
+| Host API | Purpose |
 | --- | --- |
 | `add_pnpm_script(name, workspace, script)` | Run a script in the selected package with `pnpm run` |
 | `add_pnpm_exec(name, workspace, command)` | Invoke an executable in the selected package with `pnpm exec` |
@@ -126,17 +139,17 @@ use tanzanite_pnpm::{PnpmAppExt, PnpmWorkspace};
 use tanzanite_turbo::{TurboAppExt, TurboWorkspace};
 
 let web = TurboWorkspace::new("..").filter("@tanzanite/web");
-app.add_turbo_build("build-web", web.clone(), "build")?;
-app.add_turbo_task("web", web, "dev")?.listen_tcp("http", "PORT");
+host.add_turbo_build("build-web", web.clone(), "build")?;
+host.add_turbo_task("web", web, "dev")?.listen_tcp("http", "PORT");
 
 let api = PnpmWorkspace::new("..").filter("@tanzanite/api");
 let python = if cfg!(windows) { "python.exe" } else { "python3" };
-app.add_pnpm_exec("api", api, python)?.arg("server.py").listen_tcp("http", "PORT");
+host.add_pnpm_exec("api", api, python)?.arg("server.py").listen_tcp("http", "PORT");
 ```
 
-Workspace paths are relative to the AppHost working directory. Both integrations support multiple calls to `.filter()` and pass the selectors to the respective tool unchanged. pnpm requires `pnpm-workspace.yaml`, and Turbo requires `turbo.json` or `turbo.jsonc`. To pass the DCP-assigned `PORT` to a Turbo dev task, add it to that task's `passThroughEnv`. Register each server that needs a port as its own AppHost resource with a package filter so you can inspect it individually with `ps` and `logs`. The PID belongs to the command DCP launches.
+Workspace paths are relative to the Host working directory. Both integrations support multiple calls to `.filter()` and pass the selectors to the respective tool unchanged. pnpm requires `pnpm-workspace.yaml`, and Turbo requires `turbo.json` or `turbo.jsonc`. To pass the DCP-assigned `PORT` to a Turbo dev task, add it to that task's `passThroughEnv`. Register each server that needs a port as its own Host resource with a package filter so you can inspect it individually with `ps` and `logs`. The PID belongs to the command DCP launches.
 
-To register a one-off pnpm script, use `app.add_pnpm_script("lint", workspace, "lint")?.run_to_completion();`. The AppHost runs one-off tasks in declaration order and starts services after all of them succeed. If the AppHost defines only one-off tasks, it cleans up the session and exits after the last task finishes. [Example with a Python API and a Node.js web app](examples/monorepo/README.md)
+To register a one-off pnpm script, use `host.add_pnpm_script("lint", workspace, "lint")?.run_to_completion();`. The Host runs one-off tasks in declaration order and starts services after all of them succeed. If the Host defines only one-off tasks, it cleans up the session and exits after the last task finishes. [Example with a Python API and a Node.js web app](examples/monorepo/README.md)
 
 #### Install dependencies once at the workspace root
 
@@ -150,18 +163,16 @@ Turbo 2.10 and later pass through `pnpm_config_verify_deps_before_run` by defaul
 
 | Path | Purpose |
 | --- | --- |
-| `crates/tanzanite-core` | Declarative model, runtime state, and types for session queries |
-| `crates/tanzanite-apphost` | Rust SDK, model validation, startup ordering, readiness checks, and local session API |
-| `crates/tanzanite-rust` | Optional integration that registers Cargo projects as AppHost processes |
+| `crates/tanzanite` | Application model, resource builder, validation, session types, and optional Cargo support |
+| `crates/tanzanite-host` | Host runtime, DCP client, startup ordering, readiness checks, and local session API |
+| `crates/tanzanite-rust` | Optional integration that registers Cargo projects as Host processes |
 | `crates/tanzanite-javascript` | Optional integration that registers Node.js files and `package.json` scripts |
 | `crates/tanzanite-python` | Registers Python scripts and modules and selects their interpreters |
 | `crates/tanzanite-pnpm` | pnpm workspace selectors and execution of package scripts and executables |
 | `crates/tanzanite-bun` | Runs Bun package scripts with workspace filters and launches installed executables |
 | `crates/tanzanite-yarn` | Runs Yarn scripts and commands in a project or a named workspace |
 | `crates/tanzanite-turbo` | Registers Turborepo builds and dev server tasks |
-| `crates/tanzanite-cargo` | Cargo package selection, binary selection, and builds shared by the CLI and Rust integration |
-| `crates/tanzanite-dcp` | DCP startup, session kubeconfig, resource creation and monitoring, logs, cleanup, and shutdown |
-| `crates/tanzanite-cli` | Cargo builds, AppHost execution, and the `run`, `ps`, and `logs` commands |
+| `crates/tanzanite-cli` | Cargo builds, Host execution, and the `run`, `ps`, and `logs` commands |
 | [`examples/hello-http`](examples/hello-http/README.md) | Run an HTTP server without Docker and inspect its assigned address and request logs |
 | [`examples/hello-javascript`](examples/hello-javascript/README.md) | Run a server using Node.js's built-in HTTP module through a package script |
 | [`examples/hello-python`](examples/hello-python/README.md) | Run an HTTP server built with the Python standard library |
@@ -185,7 +196,7 @@ The packaging script downloads version 17.0.0 of the Microsoft NuGet package for
 | Linux (musl) | `x86_64-unknown-linux-musl` |
 | Windows | `aarch64-pc-windows-msvc`, `x86_64-pc-windows-msvc` |
 
-Windows cross-compilation also supports the corresponding `*-pc-windows-gnullvm` targets. The packaging workflow builds release packages in native environments and verifies that an AppHost runs. It runs on tags, manual dispatch, and packaging-related pull requests. [Packaging workflow](.github/workflows/package.yml)
+Windows cross-compilation also supports the corresponding `*-pc-windows-gnullvm` targets. The packaging workflow builds release packages in native environments and verifies that a Host runs. It runs on tags, manual dispatch, and packaging-related pull requests. [Packaging workflow](.github/workflows/package.yml)
 
 ## Development settings and tests
 
@@ -195,7 +206,7 @@ Packaged releases work with the default settings. You can use the following sett
 | --- | --- |
 | `TANZANITE_DCP_PATH` | Overrides DCP selection with an explicit path. A development CLI built with plain `cargo build` uses this value or finds `dcp` on `PATH`. |
 | `TANZANITE_CACHE_DIR` | Overrides the user-specific cache directory where the bundled DCP is extracted. Defaults to `~/Library/Caches/tanzanite` on macOS, `$XDG_CACHE_HOME/tanzanite` or `~/.cache/tanzanite` on Linux, and `%LOCALAPPDATA%\tanzanite` on Windows. |
-| `TANZANITE_RUNTIME_DIR` | Sets the user-specific absolute path for session registration files for running AppHosts. |
+| `TANZANITE_RUNTIME_DIR` | Sets the user-specific absolute path for session registration files for running Hosts. |
 | `TANZANITE_RESOURCE_TIMEOUT_SECS` | Sets the resource startup timeout. Defaults to 120 seconds. |
 
 ```sh
@@ -205,9 +216,9 @@ TANZANITE_TEST_ARCHIVE="$PWD/dist/tanzanite-aarch64-apple-darwin.tar.gz" \
   cargo test --locked -p tanzanite-cli --test bundle_smoke -- --ignored
 ```
 
-The package smoke test uses a process-only AppHost to check startup, status, logs, and shutdown. It also moves the CLI to another directory and runs it again to verify that it reuses the DCP cache.
+The package smoke test uses a process-only Host to check startup, status, logs, and shutdown. It also moves the CLI to another directory and runs it again to verify that it reuses the DCP cache.
 
-With pnpm 12 and Turbo 2.10 or later, you can verify how many times dependencies are installed. The test counts actual install hook invocations in a temporary workspace while exercising direct commands, nested pnpm calls, Turbo builds, and AppHost restarts. The pnpm and Redis tests use the debug CLI built by Cargo by default. Set `TANZANITE_DCP_PATH` to use an installed DCP, or `TANZANITE_TEST_CLI` to test a packaged CLI instead. Turbo is resolved from `PATH` unless you supply `TANZANITE_TEST_TURBO`.
+With pnpm 12 and Turbo 2.10 or later, you can verify how many times dependencies are installed. The test counts actual install hook invocations in a temporary workspace while exercising direct commands, nested pnpm calls, Turbo builds, and Host restarts. The pnpm and Redis tests use the debug CLI built by Cargo by default. Set `TANZANITE_DCP_PATH` to use an installed DCP, or `TANZANITE_TEST_CLI` to test a packaged CLI instead. Turbo is resolved from `PATH` unless you supply `TANZANITE_TEST_TURBO`.
 
 ```sh
 TANZANITE_DCP_PATH=/absolute/path/to/dcp TANZANITE_TEST_TURBO=/absolute/path/to/turbo \
@@ -222,11 +233,11 @@ TANZANITE_TEST_CLI="$PWD/target/tanzanite-bin/tanzanite" TANZANITE_TEST_ENGINE=d
   cargo test --locked -p tanzanite-cli --test redis_e2e -- --ignored
 ```
 
-Use a DCP 0.27.3 binary to test the DCP adapter and the AppHost's ordering and failure handling for one-off tasks.
+Use a DCP 0.27.3 binary to test the DCP adapter and the Host's ordering and failure handling for one-off tasks.
 
 ```sh
-TANZANITE_DCP_PATH=/absolute/path/to/dcp cargo test --locked -p tanzanite-dcp --test pinned_dcp -- --ignored
-TANZANITE_DCP_PATH=/absolute/path/to/dcp cargo test --locked -p tanzanite-apphost --test startup_tasks -- --ignored
+TANZANITE_DCP_PATH=/absolute/path/to/dcp cargo test --locked -p tanzanite-host --lib dcp::pinned_dcp -- --ignored
+TANZANITE_DCP_PATH=/absolute/path/to/dcp cargo test --locked -p tanzanite-host --test startup_tasks -- --ignored
 ```
 
 ### Debug a CLI integration test
@@ -246,7 +257,7 @@ rust-lldb -- /path/to/pnpm_install-test-binary --ignored --exact pnpm_and_turbo_
 (lldb) frame variable root name
 ```
 
-The breakpoint shows the workspace path and the name of the log being checked. The CLI and AppHost are child processes. To step through their code, attach the debugger to the corresponding debug build. [pnpm test](crates/tanzanite-cli/tests/pnpm_install.rs) · [AppHost fixture](crates/tanzanite-cli/tests/fixtures/pnpm_apphost.rs)
+The breakpoint shows the workspace path and the name of the log being checked. The CLI and Host are child processes. To step through their code, attach the debugger to the corresponding debug build. [pnpm test](crates/tanzanite-cli/tests/pnpm_install.rs) · [Host fixture](crates/tanzanite-cli/tests/fixtures/pnpm_host.rs)
 
 ## License
 

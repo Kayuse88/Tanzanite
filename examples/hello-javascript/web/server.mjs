@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 
 const port = Number(process.env.PORT);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
-  throw new Error('PORT must contain the TCP port assigned by the AppHost');
+  throw new Error('PORT must contain the TCP port assigned by the Host');
 }
 
 const server = createServer((request, response) => {

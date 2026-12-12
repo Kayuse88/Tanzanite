@@ -1,11 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/tanzanite-core",
-    "crates/tanzanite-dcp",
-    "crates/tanzanite-apphost",
+    "crates/tanzanite",
+    "crates/tanzanite-host",
     "crates/tanzanite-cli",
-    "crates/tanzanite-cargo",
     "crates/tanzanite-rust",
     "crates/tanzanite-javascript",
     "crates/tanzanite-python",
@@ -17,12 +15,21 @@ members = [
     "examples/hello-http/web",
     "examples/hello-javascript",
     "examples/hello-python",
-    "examples/monorepo/apphost",
+    "examples/monorepo/host",
     "examples/redis-api/api",
-    "examples/redis-api/apphost",
+    "examples/redis-api/host",
 ]
 default-members = ["crates/tanzanite-cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/Kayuse88/Tanzanite"
+readme = "crates/README.md"
+keywords = ["tanzanite", "host", "orchestration", "dcp"]
+categories = ["development-tools"]
+
+[workspace.dependencies]
+tanzanite = { version = "0.2.0", path = "crates/tanzanite" }
+tanzanite-host = { version = "0.2.0", path = "crates/tanzanite-host" }

@@ -5,7 +5,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
-use tanzanite_core::SessionDescriptor;
+use tanzanite::SessionDescriptor;
 use tokio::process::{Child, Command};
 
 pub fn workspace_root() -> &'static Path {
@@ -47,7 +47,7 @@ pub async fn checked(command: &mut Command, limit: Duration) -> Result<String> {
     Ok(stdout.into_owned())
 }
 
-// The pnpm test runs its AppHost to completion without querying the session.
+// The pnpm test runs its Host to completion without querying the session.
 #[allow(dead_code)]
 pub fn session_descriptor(runtime: &Path) -> Result<Option<(PathBuf, SessionDescriptor)>> {
     let entries = match fs::read_dir(runtime.join("sessions")) {

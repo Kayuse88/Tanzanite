@@ -1,4 +1,4 @@
-//! Register Python scripts and modules with a Tanzanite AppHost.
+//! Register Python scripts and modules with a Tanzanite Host.
 //!
 //! Each process runs unbuffered in the project directory. Tanzanite first uses
 //! an explicit interpreter, then the interpreter under the project's `.venv`,
@@ -6,11 +6,11 @@
 //! name an executable file. If `.venv` exists, its interpreter must be usable.
 //!
 //! ```no_run
-//! use tanzanite_apphost::AppHost;
+//! use tanzanite::ResourceBuilder;
 //! use tanzanite_python::{PythonAppExt, PythonProject};
 //!
 //! # fn main() -> anyhow::Result<()> {
-//! let mut app = AppHost::new();
+//! let mut app = ResourceBuilder::new();
 //! app.add_python_app("api", "../api", "server.py")?
 //!     .listen_tcp("http", "PORT");
 //! let worker = PythonProject::new("../jobs").interpreter("env/bin/python");
@@ -24,7 +24,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use tanzanite_apphost::{AppHost, Process, Resource};
+use tanzanite::{Process, Resource, ResourceBuilder};
 
 const SYSTEM_PYTHON: &str = if cfg!(windows) {
     "python.exe"
@@ -44,7 +44,7 @@ pub struct PythonProject {
 }
 
 impl PythonProject {
-    /// Relative directories are resolved from the AppHost's working directory.
+    /// Relative directories are resolved from the Host's working directory.
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
@@ -141,7 +141,7 @@ impl<P: Into<PathBuf>> From<P> for PythonProject {
     }
 }
 
-/// Import this trait to add Python workloads to an AppHost.
+/// Import this trait to add Python workloads to a [ResourceBuilder].
 pub trait PythonAppExt {
     /// Run a script file. Relative script paths start at the project directory.
     fn add_python_app(
@@ -161,7 +161,7 @@ pub trait PythonAppExt {
     ) -> Result<Resource<'_, Process>>;
 }
 
-impl PythonAppExt for AppHost {
+impl PythonAppExt for ResourceBuilder {
     fn add_python_app(
         &mut self,
         name: impl Into<String>,
@@ -213,7 +213,7 @@ impl PythonAppExt for AppHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tanzanite_core::ResourceKindSpec;
+    use tanzanite::ResourceKindSpec;
 
     // Model tests only need an executable file; keep a venv-style symlink where supported.
     fn make_interpreter(path: &Path) {
@@ -233,7 +233,7 @@ mod tests {
             .unwrap();
         let script = project.path().join("my server.py");
         fs::write(&script, "").unwrap();
-        let mut app = AppHost::new();
+        let mut app = ResourceBuilder::new();
         app.add_python_app("api", project.path(), "my server.py")
             .unwrap()
             .arg("two words")
@@ -264,7 +264,7 @@ mod tests {
         };
         let venv_python = project.path().join(local);
         make_interpreter(&venv_python);
-        let mut app = AppHost::new();
+        let mut app = ResourceBuilder::new();
         let unicode_module = "installed_pkg.\u{c791}\u{c5c5}-worker";
         app.add_python_module("worker", project.path(), unicode_module)
             .unwrap()
@@ -288,7 +288,7 @@ mod tests {
             interpreter.clone(),
             Path::new("custom env").join(SYSTEM_PYTHON),
         ] {
-            let mut app = AppHost::new();
+            let mut app = ResourceBuilder::new();
             let config = PythonProject::new(project.path()).interpreter(input);
             app.add_python_module("worker", config, "worker").unwrap();
             let ResourceKindSpec::Process { program, .. } = &app.model().resources[0].kind else {
@@ -296,7 +296,7 @@ mod tests {
             };
             assert_eq!(program, &interpreter);
         }
-        let mut app = AppHost::new();
+        let mut app = ResourceBuilder::new();
         let config = PythonProject::new(project.path()).interpreter("missing");
         assert!(app.add_python_module("bad", config, "worker").is_err());
         assert!(app.model().resources.is_empty());
@@ -306,7 +306,7 @@ mod tests {
     fn present_but_incomplete_venv_does_not_use_path() {
         let project = tempfile::tempdir().unwrap();
         fs::create_dir(project.path().join(".venv")).unwrap();
-        let mut app = AppHost::new();
+        let mut app = ResourceBuilder::new();
         let error = app
             .add_python_module("worker", project.path(), "worker")
             .err()
@@ -323,7 +323,7 @@ mod tests {
 
         let project = tempfile::tempdir().unwrap();
         symlink("absent", project.path().join(".venv")).unwrap();
-        let mut app = AppHost::new();
+        let mut app = ResourceBuilder::new();
         assert!(app
             .add_python_module("worker", project.path(), "worker")
             .is_err());
@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn invalid_inputs_leave_the_model_unchanged() {
         let project = tempfile::tempdir().unwrap();
-        let mut app = AppHost::new();
+        let mut app = ResourceBuilder::new();
         assert!(app
             .add_python_module(" ", project.path(), "worker")
             .is_err());

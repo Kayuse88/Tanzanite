@@ -103,7 +103,7 @@ async fn ready_endpoints(
 }
 
 async fn healthy_run(cli: &Path, runtime: &Path, trace: &Path) -> Result<()> {
-    let manifest = support::workspace_root().join("examples/redis-api/apphost/Cargo.toml");
+    let manifest = support::workspace_root().join("examples/redis-api/host/Cargo.toml");
     let log = fs::File::create(trace)?;
     let mut cmd = command(cli, runtime);
     #[cfg(windows)]
@@ -155,9 +155,8 @@ async fn broken_run(cli: &Path, engine: &Path, base: &Path, runtime: &Path) -> R
     let project = base.join("broken");
     fs::create_dir(&project)?;
     let manifest = project.join("Cargo.toml");
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/redis_broken_apphost.rs");
-    let sdk = support::workspace_root().join("crates/tanzanite-apphost");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/redis_broken_host.rs");
+    let sdk = support::workspace_root().join("crates/tanzanite-host");
     fs::write(
         &manifest,
         format!(
@@ -172,7 +171,7 @@ path = {}
 [dependencies]
 anyhow = "1"
 tokio = {{version = "1", features = ["macros", "rt-multi-thread"]}}
-tanzanite-apphost = {{path = {}}}
+tanzanite-host = {{path = {}}}
 "#,
             support::toml_path(&source)?,
             support::toml_path(&sdk)?

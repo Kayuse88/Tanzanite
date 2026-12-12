@@ -10,7 +10,7 @@ async fn hello() -> &'static str {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let port: u16 = env::var("PORT").context("AppHost must set PORT")?.parse()?;
+    let port: u16 = env::var("PORT").context("Host must set PORT")?.parse()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     println!("Listening on {}", listener.local_addr()?);
     axum::serve(listener, Router::new().route("/", get(hello))).await?;

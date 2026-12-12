@@ -1,4 +1,4 @@
-//! Exercise real pnpm installations and Turbo's strict environment with a Tanzanite AppHost.
+//! Exercise real pnpm installations and Turbo's strict environment with a Tanzanite Host.
 //! Use TANZANITE_DCP_PATH for the Cargo-built CLI or set TANZANITE_TEST_CLI to a bundled
 //! CLI. TANZANITE_TEST_TURBO can point to an installed Turbo executable outside PATH.
 mod support;
@@ -67,10 +67,10 @@ require("node:fs").appendFileSync(require("node:path").join(__dirname, log), act
     Ok(())
 }
 
-fn write_apphost(directory: &Path) -> Result<()> {
+fn write_host(directory: &Path) -> Result<()> {
     let root = support::workspace_root();
     fs::create_dir_all(directory)?;
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pnpm_apphost.rs");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pnpm_host.rs");
     let mut manifest = format!(
         r#"[workspace]
 [package]
@@ -85,7 +85,7 @@ tokio = {{ version = "1", features = ["rt", "macros"] }}
 "#,
         support::toml_path(&source)?
     );
-    for name in ["tanzanite-apphost", "tanzanite-pnpm", "tanzanite-turbo"] {
+    for name in ["tanzanite-host", "tanzanite-pnpm", "tanzanite-turbo"] {
         let path = support::toml_path(&root.join("crates").join(name))?;
         manifest.push_str(&format!("{name} = {{ path = {path} }}\n"));
     }
@@ -110,7 +110,7 @@ async fn pnpm_and_turbo_reuse_one_workspace_install() -> Result<()> {
     let base = temp.path();
     let workspace = base.join("workspace");
     let control = base.join("control");
-    let apphost = workspace.join("apphost");
+    let host = workspace.join("host");
     let pnpm = Path::new(if cfg!(windows) { "pnpm.exe" } else { "pnpm" });
     let cargo = PathBuf::from(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     let cli = env::var_os("TANZANITE_TEST_CLI")
@@ -169,9 +169,9 @@ async fn pnpm_and_turbo_reuse_one_workspace_install() -> Result<()> {
     .await?;
     assert_eq!(log_lines(&control, "installs")?, ["install"]);
 
-    write_apphost(&apphost)?;
+    write_host(&host)?;
     support::checked(
-        command(&cargo, &apphost).args(["build", "--quiet"]),
+        command(&cargo, &host).args(["build", "--quiet"]),
         Duration::from_secs(600),
     )
     .await?;

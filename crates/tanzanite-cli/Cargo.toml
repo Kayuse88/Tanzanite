@@ -2,18 +2,25 @@
 name = "tanzanite-cli"
 version.workspace = true
 edition.workspace = true
+description = "Run a Tanzanite Host, inspect local services, and stream their logs"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "tanzanite"
 path = "src/main.rs"
+# The library owns the tanzanite/ rustdoc output. The CLI uses clap --help.
+doc = false
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
-tanzanite-cargo = { path = "../tanzanite-cargo" }
-tanzanite-core = { path = "../tanzanite-core" }
+tanzanite = { workspace = true, features = ["cargo"] }
 serde_json = "1"
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }

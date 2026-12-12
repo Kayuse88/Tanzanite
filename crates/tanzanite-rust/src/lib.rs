@@ -1,8 +1,8 @@
-//! Register Cargo applications with a Tanzanite AppHost.
+//! Register Cargo applications with a Tanzanite Host.
 
 use std::path::PathBuf;
 
-use tanzanite_apphost::{AppHost, Process, Resource};
+use tanzanite::{Process, Resource, ResourceBuilder};
 
 /// Select the package and binary to run from a Cargo manifest.
 pub struct RustApp {
@@ -12,7 +12,7 @@ pub struct RustApp {
 }
 
 impl RustApp {
-    /// Relative manifest paths are resolved from the AppHost's working directory.
+    /// Relative manifest paths are resolved from the Host's working directory.
     pub fn new(manifest: impl Into<PathBuf>) -> Self {
         Self {
             manifest: manifest.into(),
@@ -40,16 +40,16 @@ impl<P: Into<PathBuf>> From<P> for RustApp {
     }
 }
 
-/// Import this trait to add Cargo applications to an AppHost.
+/// Import this trait to add Cargo applications to a [ResourceBuilder].
 pub trait RustAppExt {
-    /// Build the selected binary at AppHost startup and run it as a process.
+    /// Build the selected binary at Host startup and run it as a process.
     /// The process's working directory defaults to the manifest's directory.
     ///
     /// ```no_run
-    /// use tanzanite_apphost::AppHost;
+    /// use tanzanite::ResourceBuilder;
     /// use tanzanite_rust::{RustApp, RustAppExt};
     ///
-    /// let mut app = AppHost::new();
+    /// let mut app = ResourceBuilder::new();
     /// app.add_rust_app("api", "../api/Cargo.toml").listen_tcp("http", "PORT");
     /// app.add_rust_app("jobs", RustApp::new("../Cargo.toml").package("backend").bin("worker"));
     /// ```
@@ -60,7 +60,7 @@ pub trait RustAppExt {
     ) -> Resource<'_, Process>;
 }
 
-impl RustAppExt for AppHost {
+impl RustAppExt for ResourceBuilder {
     fn add_rust_app(
         &mut self,
         name: impl Into<String>,
@@ -69,8 +69,12 @@ impl RustAppExt for AppHost {
         let app = app.into();
         let directory = app.manifest.parent().map(|path| path.to_owned());
         let mut resource = self.add_process_with(name, app.manifest.clone(), async move {
-            tanzanite_cargo::build_binary(&app.manifest, app.package.as_deref(), app.bin.as_deref())
-                .await
+            tanzanite::cargo::build_binary(
+                &app.manifest,
+                app.package.as_deref(),
+                app.bin.as_deref(),
+            )
+            .await
         });
         if let Some(directory) = directory {
             resource.cwd(directory);
