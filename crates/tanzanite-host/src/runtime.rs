@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::control::{router, Api, Registration};
+use crate::dashboard::Dashboard;
 use crate::observe::Observation;
 use crate::Host;
 use tanzanite::service_name;
@@ -42,12 +43,13 @@ pub(crate) async fn run(app: Host) -> Result<()> {
 
     let stop = CancellationToken::new();
     let mut signals = signals(stop.clone())?;
-    let model = tokio::select! {
+    let mut model = tokio::select! {
         biased;
         _ = stop.cancelled() => return Ok(()),
         result = prepare(app, &current) => result?,
     };
 
+    let dashboard = Dashboard::bind(&mut model).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let descriptor = SessionDescriptor {
         run_id: run_id.to_string(),
@@ -98,9 +100,15 @@ pub(crate) async fn run(app: Host) -> Result<()> {
             observed: observed.clone(),
             stop: stop.clone(),
         };
-        let router = router(api, &descriptor.token);
+        let router = router(api.clone(), &descriptor.token);
         registration = Some(Registration::publish(&descriptor)?);
         eprintln!("Tanzanite session {run_id}");
+        let dashboard_server = async {
+            match dashboard {
+                Some(server) => server.serve(api, &descriptor).await,
+                None => future::pending().await,
+            }
+        };
         let server = async {
             axum::serve(listener, router)
                 .await
@@ -128,6 +136,7 @@ pub(crate) async fn run(app: Host) -> Result<()> {
         tokio::select! {
             biased;
             _ = stop.cancelled() => Ok(()),
+            result = dashboard_server => result,
             result = workload => result,
             result = server => result,
             result = monitor(&mut dcp) => result,

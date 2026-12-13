@@ -45,6 +45,23 @@ curl http://127.0.0.1:51342/
 
 The response is `Hello from Tanzanite!`, and the server logs show `GET /`. Use `logs web --follow` to stream new output. If you have several runs in the workspace, pass `--run <id>` to `ps` or `logs`. Press Ctrl+C in the first terminal to stop the session and its resources.
 
+## Local dashboard
+
+Each Host starts a [local dashboard](dashboard/README.md) on its own loopback port. Open the full **Dashboard** URL printed at startup to see live resources, their dependencies, console output and OpenTelemetry data. Keep that URL private. Its session token lets the browser inspect and stop the Host. The dashboard shuts down with the Host.
+
+Use `--open` to launch the default browser or `--no-dashboard` to skip the dashboard and its telemetry receiver. The two flags are mutually exclusive.
+
+```sh
+tanzanite run --open --manifest-path examples/hello-http/Cargo.toml
+tanzanite run --no-dashboard --manifest-path examples/hello-http/Cargo.toml
+```
+
+The Rust `tanzanite-host` package includes the compiled SvelteKit UI and the HTTP server. Running them requires no Node.js installation or separate dashboard package. Existing projects need a version of `tanzanite-host` that includes the dashboard.
+
+When debugging the Host binary directly, use its project directory as the working directory and provide DCP through `TANZANITE_DCP_PATH` or `PATH`. The dashboard starts from `host.run().await`. Set `TANZANITE_DASHBOARD_OPEN=1` in the IDE run configuration to open a browser automatically.
+
+For local processes, the Host supplies the OpenTelemetry service name and OTLP/HTTP exporter defaults. Existing exporter settings take precedence. To see structured logs, distributed traces and metrics, enable instrumentation and exporters in each service. See [OpenTelemetry configuration and limits](dashboard/README.md#send-opentelemetry).
+
 ## Define a Host
 
 A Host is a Rust binary that depends on `tanzanite-host`. Use `add_process()` to register an executable and `add_container()` to register a container image. To register a Cargo project, add the `tanzanite-rust` dependency and import `RustAppExt`. This Host starts Redis and waits for it to accept connections before launching the API.
@@ -164,7 +181,8 @@ Turbo 2.10 and later pass through `pnpm_config_verify_deps_before_run` by defaul
 | Path | Purpose |
 | --- | --- |
 | `crates/tanzanite` | Application model, resource builder, validation, session types, and optional Cargo support |
-| `crates/tanzanite-host` | Host runtime, DCP client, startup ordering, readiness checks, and local session API |
+| `crates/tanzanite-host` | Host runtime, DCP client, startup ordering, readiness checks, local session API and embedded dashboard |
+| [`dashboard`](dashboard/README.md) | SvelteKit source and build tooling for the embedded dashboard |
 | `crates/tanzanite-rust` | Optional integration that registers Cargo projects as Host processes |
 | `crates/tanzanite-javascript` | Optional integration that registers Node.js files and `package.json` scripts |
 | `crates/tanzanite-python` | Registers Python scripts and modules and selects their interpreters |
@@ -208,6 +226,8 @@ Packaged releases work with the default settings. You can use the following sett
 | `TANZANITE_CACHE_DIR` | Overrides the user-specific cache directory where the bundled DCP is extracted. Defaults to `~/Library/Caches/tanzanite` on macOS, `$XDG_CACHE_HOME/tanzanite` or `~/.cache/tanzanite` on Linux, and `%LOCALAPPDATA%\tanzanite` on Windows. |
 | `TANZANITE_RUNTIME_DIR` | Sets the user-specific absolute path for session registration files for running Hosts. |
 | `TANZANITE_RESOURCE_TIMEOUT_SECS` | Sets the resource startup timeout. Defaults to 120 seconds. |
+| `TANZANITE_DASHBOARD` | Set to `0` to disable the dashboard and its OTLP receiver. Defaults to `1`. |
+| `TANZANITE_DASHBOARD_OPEN` | Set to `1` to open the browser when the dashboard starts. Defaults to `0`. Explicit CLI flags override these environment settings. |
 
 ```sh
 cargo test --workspace --locked
@@ -233,11 +253,12 @@ TANZANITE_TEST_CLI="$PWD/target/tanzanite-bin/tanzanite" TANZANITE_TEST_ENGINE=d
   cargo test --locked -p tanzanite-cli --test redis_e2e -- --ignored
 ```
 
-Use a DCP 0.27.3 binary to test the DCP adapter and the Host's ordering and failure handling for one-off tasks.
+Use a DCP 0.27.3 binary to test the DCP adapter, one-off task ordering and failure handling, and the embedded dashboard's lifecycle.
 
 ```sh
 TANZANITE_DCP_PATH=/absolute/path/to/dcp cargo test --locked -p tanzanite-host --lib dcp::pinned_dcp -- --ignored
 TANZANITE_DCP_PATH=/absolute/path/to/dcp cargo test --locked -p tanzanite-host --test startup_tasks -- --ignored
+TANZANITE_DCP_PATH=/absolute/path/to/dcp cargo test --locked -p tanzanite-cli --test dashboard -- --ignored
 ```
 
 ### Debug a CLI integration test

@@ -1,0 +1,47 @@
+# Tanzanite dashboard
+
+Each Host serves its own SvelteKit dashboard on a dynamically assigned loopback port. Run a Host with the [Tanzanite CLI](../README.md#run-a-packaged-release) and open the **Dashboard** URL printed in the terminal. From the repository root, this example opens the browser automatically.
+
+```sh
+tanzanite run --open --manifest-path examples/hello-http/Cargo.toml
+```
+
+Use `tanzanite run --no-dashboard` to skip the dashboard and its OpenTelemetry receiver. The dashboard is embedded in `tanzanite-host`. Running it requires no Node.js installation.
+
+Treat the printed URL as a credential. Its fragment contains a separate dashboard token that lets the browser read the session and stop the Host. The page removes the fragment and saves the token in tab-scoped session storage for reloads. To open a fresh tab, use the full URL from the terminal. Each new run gets its own URL.
+
+## Inspect a session
+
+- Choose a resource to see its status, endpoints, PID and dependencies. The graph shows readiness waits and endpoint references. Drag to pan, use the zoom controls, and select the percentage to fit the graph.
+- Open **Console logs** to follow stdout or stderr. Pause updates to read a snapshot. Download the visible results or use **⌘ K** or **Ctrl K** to jump to a resource or page.
+- Use **Session actions** in the header to export the current resource list and telemetry window as JSON or stop the whole session after confirmation. The snapshot excludes raw console output. Export anything you need before stopping.
+- **Overview** shows request statistics when traces arrive. Otherwise, it shows running resources, endpoint count and uptime. P95 is the nearest-rank 95th percentile of observed trace duration. A trace counts as failed if any span reports an error. Resource activity bars show span and structured log counts relative to that resource’s peak.
+
+## Send OpenTelemetry
+
+Enable OpenTelemetry instrumentation and SDK exporters in your workloads. The Host sets `OTEL_SERVICE_NAME` to the resource name for local processes that have no service name configured. If neither exporter variable is already set, it supplies `OTEL_EXPORTER_OTLP_ENDPOINT` with the dashboard origin and `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`. Existing environment values take precedence. **Settings** shows an example for the current session.
+
+The receiver accepts OTLP/HTTP JSON or Protobuf with optional gzip at `/v1/logs`, `/v1/traces` and `/v1/metrics`. Requests are limited to 4 MiB before and after decompression. The receiver accepts local telemetry without the browser token. Keep the service on loopback in a trusted development environment. Containers have a separate network namespace, so the Host skips these defaults for containers.
+
+The Host retains the latest 2,000 records per signal in memory until shutdown. The dashboard shows up to an hour of data, including services that use custom names. Resource-specific filters match the resource name against `service.name`. Missing spans or evicted records can affect trace summaries.
+
+## Develop the UI
+
+Use Node.js 22.18+ on the 22.x line or Node.js 24+ and npm. Run these commands in `dashboard/`.
+
+```sh
+npm ci
+npm run dev
+```
+
+Open the URL printed by Vite, normally [127.0.0.1:5180](http://127.0.0.1:5180). The development server runs a simulated **storefront** session. Sample endpoints copy their addresses. Live sessions only appear in the embedded dashboard.
+
+## Verify and update the embedded UI
+
+```sh
+npm run check
+npm test
+npm run embed
+```
+
+`npm run build` generates the static client in `build/`. Its HTML includes the JavaScript, styles, fonts and logo. `npm run embed` runs this build, compresses the HTML and writes it alongside third-party notices in [dashboard-dist](../crates/tanzanite-host/dashboard-dist/). Commit both generated files with UI changes. Rebuild and run the Host to test against live resources and telemetry.

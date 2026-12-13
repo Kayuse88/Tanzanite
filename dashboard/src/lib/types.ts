@@ -1,0 +1,53 @@
+export interface Resource {
+  name: string;
+  kind: string;
+  state: string;
+  pid: number | null;
+  endpoints: Record<string, string>;
+  message: string | null;
+  dependencies?: string[];
+  command?: string;
+}
+
+export interface Session {
+  id: string;
+  workspace: string;
+  pid: number;
+  startedAt: number;
+  resources: Resource[];
+}
+
+export type Attributes = Record<string, string>;
+export interface LogRecord {
+  time: number;
+  service: string;
+  severity: string;
+  message: string;
+  attributes: Attributes;
+  traceId?: string;
+  spanId?: string;
+}
+export interface Span {
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  service: string;
+  name: string;
+  start: number;
+  duration: number;
+  error: boolean;
+  attributes: Attributes;
+}
+export interface Metric {
+  service: string;
+  name: string;
+  unit: string;
+  time: number;
+  value: number;
+  attributes: Attributes;
+}
+export interface Telemetry {
+  logs: LogRecord[];
+  spans: Span[];
+  metrics: Metric[];
+}

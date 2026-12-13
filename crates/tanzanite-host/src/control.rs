@@ -1,8 +1,8 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::dcp::DcpClient;
 use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
@@ -11,11 +11,15 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
-use tanzanite::{sessions_dir, AppModel, ResourceStatus, SessionDescriptor};
+use serde::{Deserialize, Serialize};
+use tanzanite::{
+    sessions_dir, AppModel, EnvValue, ResourceKindSpec, ResourceSpec, ResourceStatus,
+    SessionDescriptor,
+};
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 
+use crate::dcp::DcpClient;
 use crate::observe::{kind, Observation};
 
 #[derive(Clone)]
@@ -48,16 +52,46 @@ pub(crate) fn router(api: Api, token: &str) -> Router {
         }))
 }
 
+#[derive(Serialize)]
+pub(crate) struct ResourceView {
+    #[serde(flatten)]
+    status: ResourceStatus,
+    command: String,
+    dependencies: BTreeSet<String>,
+}
+
+impl ResourceView {
+    fn new(spec: &ResourceSpec, observed: &Observation) -> Result<Self> {
+        // Only project the display name. Paths, arguments and environment values
+        // may contain credentials or other private information.
+        let command = match &spec.kind {
+            ResourceKindSpec::Container { image } => image.clone(),
+            ResourceKindSpec::Process { program, .. } => program
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        };
+        Ok(Self {
+            status: observed.status(spec)?,
+            command,
+            dependencies: spec
+                .wait_for
+                .iter()
+                .chain(spec.env.values().filter_map(|value| match value {
+                    EnvValue::Address(reference) => Some(reference),
+                    EnvValue::Literal(_) => None,
+                }))
+                .map(|r| r.resource.clone())
+                .collect(),
+        })
+    }
+}
+
 async fn resources(
     State(api): State<Api>,
-) -> Result<Json<Vec<ResourceStatus>>, (StatusCode, String)> {
-    api.model
-        .resources
-        .iter()
-        .map(|spec| api.observed.status(spec))
-        .collect::<Result<Vec<_>>>()
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
+) -> Result<Json<Vec<ResourceView>>, (StatusCode, String)> {
+    api.snapshot().map(Json)
 }
 
 #[derive(Deserialize)]
@@ -68,16 +102,35 @@ struct Logs {
 }
 
 async fn logs(State(api): State<Api>, Path(name): Path<String>, Query(q): Query<Logs>) -> Response {
-    let Some(spec) = api.model.resources.iter().find(|r| r.name == name) else {
-        return (StatusCode::NOT_FOUND, format!("unknown resource '{name}'")).into_response();
-    };
-    let source = q.source.as_deref().unwrap_or("stdout");
-    if !matches!(source, "stdout" | "stderr") {
-        return (StatusCode::BAD_REQUEST, "source must be stdout or stderr").into_response();
+    api.console(&name, q.source.as_deref(), q.follow).await
+}
+
+impl Api {
+    pub(crate) fn snapshot(&self) -> Result<Vec<ResourceView>, (StatusCode, String)> {
+        self.model
+            .resources
+            .iter()
+            .map(|spec| ResourceView::new(spec, &self.observed))
+            .collect::<Result<Vec<_>>>()
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
     }
-    match api.client.log(kind(spec), &name, source, q.follow).await {
-        Ok(response) => Body::from_stream(response.bytes_stream()).into_response(),
-        Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+
+    pub(crate) async fn console(&self, name: &str, source: Option<&str>, follow: bool) -> Response {
+        let Some(spec) = self.model.resources.iter().find(|r| r.name == name) else {
+            return (StatusCode::NOT_FOUND, format!("unknown resource '{name}'")).into_response();
+        };
+        let source = source.unwrap_or("stdout");
+        if !matches!(source, "stdout" | "stderr") {
+            return (StatusCode::BAD_REQUEST, "source must be stdout or stderr").into_response();
+        }
+        match self.client.log(kind(spec), name, source, follow).await {
+            Ok(response) => (
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                Body::from_stream(response.bytes_stream()),
+            )
+                .into_response(),
+            Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+        }
     }
 }
 
@@ -104,5 +157,59 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Host;
+    use serde_json::json;
+
+    #[test]
+    fn resource_view_preserves_status_and_only_exposes_display_metadata() {
+        let mut app = Host::new();
+        let cache = app
+            .add_container("cache", "redis:7")
+            .tcp("redis", 6379)
+            .endpoint("redis");
+        let db = app
+            .add_container("db", "postgres:17")
+            .tcp("db", 5432)
+            .endpoint("db");
+        let queue = app
+            .add_process("queue", "worker")
+            .tcp("admin", 4000)
+            .endpoint("admin");
+        app.add_process("api", "private/bin/server")
+            .arg("--password=secret")
+            .cwd("private")
+            .env("TOKEN", "secret")
+            .env("DB", db.address())
+            .env("CACHE", cache.address())
+            .wait_for_tcp(queue)
+            .wait_for_tcp(cache);
+        app.validate().unwrap();
+
+        let observed = Observation::default();
+        let view =
+            |spec| serde_json::to_value(ResourceView::new(spec, &observed).unwrap()).unwrap();
+        let resources = &app.model().resources;
+        let cache = view(&resources[0]);
+        assert_eq!(cache["command"], "redis:7");
+        assert_eq!(cache["dependencies"], json!([]));
+
+        let api = view(&resources[3]);
+        assert_eq!(
+            api,
+            json!({
+                "name": "api", "kind": "process", "state": "Pending",
+                "pid": null, "endpoints": {}, "message": null,
+                "command": "server", "dependencies": ["cache", "db", "queue"]
+            })
+        );
+        // The existing CLI decodes this same payload as ResourceStatus.
+        let status: ResourceStatus = serde_json::from_value(api).unwrap();
+        assert_eq!(status.name, "api");
     }
 }

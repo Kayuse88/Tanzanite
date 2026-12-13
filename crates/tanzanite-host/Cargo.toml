@@ -12,7 +12,10 @@ categories.workspace = true
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+flate2 = "1"
 futures-util = "0.3"
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "with-serde", "logs", "metrics", "trace"] }
+prost = "0.14"
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 tanzanite.workspace = true
@@ -23,3 +26,6 @@ tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

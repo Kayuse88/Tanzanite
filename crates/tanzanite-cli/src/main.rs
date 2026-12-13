@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::process::Command;
 
 #[derive(Parser)]
@@ -27,11 +27,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Build the Host package and run a local DCP session
-    Run {
-        /// Host binary target (defaults to the package's default-run)
-        #[arg(long)]
-        bin: Option<String>,
-    },
+    Run(RunOptions),
     /// Show resource state, process IDs and allocated endpoints
     Ps {
         /// Select a specific run ID
@@ -52,6 +48,19 @@ enum Action {
         #[arg(long)]
         run: Option<String>,
     },
+}
+
+#[derive(Args)]
+struct RunOptions {
+    /// Host binary target (defaults to the package's default-run)
+    #[arg(long)]
+    bin: Option<String>,
+    /// Open the local dashboard in the default browser
+    #[arg(long, conflicts_with = "no_dashboard")]
+    open: bool,
+    /// Run without the local dashboard
+    #[arg(long)]
+    no_dashboard: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -75,7 +84,7 @@ async fn main() {
 async fn execute(cli: Cli) -> Result<i32> {
     let manifest = cli.manifest_path.as_deref();
     match cli.command {
-        Action::Run { bin } => run(manifest, bin.as_deref()).await,
+        Action::Run(options) => run(manifest, options).await,
         Action::Ps { run } => {
             current_session(manifest, run.as_deref())
                 .await?
@@ -112,16 +121,25 @@ async fn current_session(
     session::select(workspace.as_deref(), run).await
 }
 
-async fn run(manifest: Option<&Path>, bin: Option<&str>) -> Result<i32> {
+async fn run(manifest: Option<&Path>, options: RunOptions) -> Result<i32> {
     let shutdown = termination();
     tokio::pin!(shutdown);
     let host = tokio::select! {
         biased;
         signal = &mut shutdown => return Ok(signal?),
-        host = project::build(manifest, bin) => host?,
+        host = project::build(manifest, options.bin.as_deref()) => host?,
     };
     let id = uuid::Uuid::new_v4().to_string();
     let mut command = Command::new(&host.executable);
+    if options.open {
+        command
+            .env("TANZANITE_DASHBOARD", "1")
+            .env("TANZANITE_DASHBOARD_OPEN", "1");
+    } else if options.no_dashboard {
+        command
+            .env("TANZANITE_DASHBOARD", "0")
+            .env("TANZANITE_DASHBOARD_OPEN", "0");
+    }
     match bundle::dcp_path()? {
         Some(path) => {
             command.env("TANZANITE_DCP_PATH", path);

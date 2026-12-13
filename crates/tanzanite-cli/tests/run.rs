@@ -31,14 +31,18 @@ fn write_package(
     fs::write(source, code).unwrap();
 }
 
-fn run(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tanzanite"))
+fn run_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tanzanite"));
+    command
         .arg("run")
         .args(args)
         .env("CARGO_TARGET_DIR", root.join("build elsewhere"))
-        .current_dir(root)
-        .output()
-        .unwrap()
+        .current_dir(root);
+    command
+}
+
+fn run(root: &Path, args: &[&str]) -> Output {
+    run_command(root, args).output().unwrap()
 }
 
 fn assert_exit(output: Output, code: i32) {
@@ -48,6 +52,48 @@ fn assert_exit(output: Output, code: i32) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn rejects_conflicting_dashboard_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(dir.path(), &["--open", "--no-dashboard"]);
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("--open") && message.contains("--no-dashboard"));
+    assert_exit(output, 2);
+}
+
+#[test]
+fn dashboard_flags_override_inherited_settings() {
+    let dir = workspace(&["host"]);
+    write_package(
+        dir.path(),
+        "host",
+        "host",
+        "",
+        "main.rs",
+        r#"
+fn main() {
+    let dashboard = std::env::var("TANZANITE_DASHBOARD").unwrap();
+    let open = std::env::var("TANZANITE_DASHBOARD_OPEN").unwrap();
+    println!("{dashboard} {open}");
+}
+"#,
+    );
+    for (args, dashboard, open, expected) in [
+        (vec![], "0", "0", "0 0"),
+        (vec!["--manifest-path", "Cargo.toml"], "1", "0", "1 0"),
+        (vec!["--open"], "0", "0", "1 1"),
+        (vec!["--no-dashboard"], "1", "1", "0 0"),
+    ] {
+        let output = run_command(dir.path(), &args)
+            .env("TANZANITE_DASHBOARD", dashboard)
+            .env("TANZANITE_DASHBOARD_OPEN", open)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+        assert_exit(output, 0);
+    }
 }
 
 #[test]

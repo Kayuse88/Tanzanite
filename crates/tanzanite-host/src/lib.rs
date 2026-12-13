@@ -11,6 +11,7 @@
 //! ```
 
 mod control;
+mod dashboard;
 mod dcp;
 mod observe;
 mod runtime;

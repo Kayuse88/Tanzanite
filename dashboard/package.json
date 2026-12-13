@@ -1,0 +1,31 @@
+{
+  "name": "tanzanite-dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.18.0 || >=24"
+  },
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "preview": "vite preview",
+    "embed": "npm run build && node embed.js",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@fontsource-variable/inter": "^5",
+    "@fontsource-variable/jetbrains-mono": "^5",
+    "@lucide/svelte": "^1.91.0",
+    "@sveltejs/adapter-static": "^3.0.10",
+    "@sveltejs/kit": "^2.70.3",
+    "@sveltejs/vite-plugin-svelte": "^7",
+    "@types/node": "^24",
+    "simple-icons": "^16",
+    "svelte": "^5.57.0",
+    "svelte-check": "^4",
+    "typescript": "^6.0.0",
+    "vite": "^8.3.0"
+  }
+}
