@@ -1,7 +1,11 @@
+export type ResourceAction = 'start' | 'stop' | 'restart';
+
 export interface Resource {
   name: string;
   kind: string;
   state: string;
+  actions: ResourceAction[];
+  generation?: number;
   pid: number | null;
   endpoints: Record<string, string>;
   message: string | null;

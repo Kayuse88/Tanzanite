@@ -25,7 +25,7 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 use uuid::Uuid;
 
-use crate::control::{Api, ResourceView};
+use crate::control::{Action, Api, ResourceView};
 
 pub(super) struct Dashboard {
     listener: TcpListener,
@@ -73,6 +73,10 @@ impl Dashboard {
         let routes = Router::new()
             .route("/api/sessions", get(sessions))
             .route("/api/sessions/{id}/logs", get(logs))
+            .route(
+                "/api/sessions/{id}/resources/{name}/{action}",
+                post(resource_action),
+            )
             .route("/api/sessions/{id}/stop", post(shutdown))
             .with_state(Arc::new(session))
             .merge(telemetry::router())
@@ -231,6 +235,16 @@ async fn logs(
         .api
         .console(&q.name, q.source.as_deref(), q.follow)
         .await
+}
+
+async fn resource_action(
+    State(session): State<Arc<Session>>,
+    Path((id, name, action)): Path<(String, String, Action)>,
+) -> Response {
+    if session.id != id {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    session.api.act(&name, action).await.into_response()
 }
 
 async fn shutdown(State(session): State<Arc<Session>>, Path(id): Path<String>) -> StatusCode {

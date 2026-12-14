@@ -1,7 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buckets, endpointUrl, groupTraces, health, selectTelemetry, summary } from '../src/lib/model.ts';
-import { demoTelemetry, exampleSession } from '../src/lib/demo.ts';
+import {
+  buckets,
+  endpointUrl,
+  groupTraces,
+  health,
+  selectTelemetry,
+  summary,
+  transitioning
+} from '../src/lib/model.ts';
+import { demoAction, demoTelemetry, exampleSession } from '../src/lib/demo.ts';
 import type { Span, Telemetry } from '../src/lib/types.ts';
 
 const root: Span = {
@@ -65,6 +73,38 @@ test('demo windows retain trace and log identities as the time range changes', (
   const long = demoTelemetry(now, 15);
   assert.ok(long.spans.length > short.spans.length);
   assert.deepEqual(selectTelemetry(long, undefined, now, 5), short);
+});
+
+test('commands suppress further actions until the resource has settled', () => {
+  const resource = exampleSession(0).resources[0];
+  for (const action of ['start', 'stop', 'restart'] as const) {
+    const busy = transitioning(resource, action);
+    assert.equal(health(busy), 'waiting');
+    assert.deepEqual(busy.actions, []);
+    assert.equal(busy.pid, null);
+  }
+  assert.equal(transitioning(resource), resource);
+  assert.deepEqual(resource.actions, ['stop', 'restart']);
+});
+
+test('demo controls leave other services and public endpoints intact', () => {
+  const initial = exampleSession(0);
+  const [web] = initial.resources;
+  const stopped = demoAction(initial, web.name, 'stop');
+  assert.equal(stopped.resources[0].state, 'Stopped');
+  assert.deepEqual(stopped.resources[0].actions, ['start']);
+  assert.equal(stopped.resources[0].pid, null);
+  assert.deepEqual(stopped.resources.slice(1), initial.resources.slice(1));
+  const started = demoAction(stopped, web.name, 'start');
+  assert.deepEqual(started.resources[0].actions, ['stop', 'restart']);
+  assert.notEqual(started.resources[0].pid, web.pid);
+  assert.deepEqual(started.resources[0].endpoints, web.endpoints);
+  const restarted = demoAction(started, 'postgres', 'restart');
+  assert.equal(restarted.resources[0], started.resources[0]);
+  const db = restarted.resources.find((r) => r.name === 'postgres')!;
+  assert.equal(db.state, 'Running');
+  assert.equal(db.generation, 1);
+  assert.equal(db.pid, null);
 });
 
 test('links are limited to web endpoints on loopback and exit failures are visible', () => {

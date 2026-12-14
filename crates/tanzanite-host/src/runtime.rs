@@ -18,9 +18,9 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::control::{router, Api, Registration};
+use crate::control::{router, Action, Api, Controls, Registration};
 use crate::dashboard::Dashboard;
-use crate::observe::Observation;
+use crate::observe::{kind, terminal, Observation};
 use crate::Host;
 use tanzanite::service_name;
 
@@ -40,6 +40,7 @@ pub(crate) async fn run(app: Host) -> Result<()> {
         .context("invalid resource startup timeout")?
         .unwrap_or(120);
     ensure!(deadline > 0, "resource startup timeout must be positive");
+    let deadline = Duration::from_secs(deadline);
 
     let stop = CancellationToken::new();
     let mut signals = signals(stop.clone())?;
@@ -106,6 +107,7 @@ pub(crate) async fn run(app: Host) -> Result<()> {
             client: client.clone(),
             model: model.clone(),
             observed: observed.clone(),
+            controls: Arc::new(Controls::default()),
             stop: stop.clone(),
         };
         let router = router(api.clone(), &descriptor.token);
@@ -113,7 +115,7 @@ pub(crate) async fn run(app: Host) -> Result<()> {
         eprintln!("Tanzanite session {run_id}");
         let dashboard_server = async {
             match dashboard {
-                Some(server) => server.serve(api, &descriptor).await,
+                Some(server) => server.serve(api.clone(), &descriptor).await,
                 None => future::pending().await,
             }
         };
@@ -122,30 +124,11 @@ pub(crate) async fn run(app: Host) -> Result<()> {
                 .await
                 .context("Host control server stopped")
         };
-        let workload = async {
-            launch(
-                &model,
-                &client,
-                &observed,
-                &current,
-                Duration::from_secs(deadline),
-            )
-            .await?;
-            if model
-                .resources
-                .iter()
-                .all(|r| r.lifecycle == ResourceLifecycle::StartupTask)
-            {
-                return Ok(());
-            }
-            eprintln!("Application ready");
-            future::pending::<Result<()>>().await
-        };
         tokio::select! {
             biased;
             _ = stop.cancelled() => Ok(()),
             result = dashboard_server => result,
-            result = workload => result,
+            result = run_resources(&api, &current, deadline) => result,
             result = server => result,
             result = monitor(&mut dcp) => result,
             signal = signals.join_next() => match signal {
@@ -252,20 +235,15 @@ fn signals(stop: CancellationToken) -> Result<tokio::task::JoinSet<Result<()>>> 
     Ok(tasks)
 }
 
-async fn launch(
-    model: &AppModel,
-    client: &DcpClient,
-    observed: &Observation,
-    current: &Path,
-    deadline: Duration,
-) -> Result<()> {
+async fn run_resources(api: &Api, current: &Path, deadline: Duration) -> Result<()> {
+    let (model, client, observed) = (&api.model, &api.client, &api.observed);
     for task in model
         .resources
         .iter()
         .filter(|r| r.lifecycle == ResourceLifecycle::StartupTask)
     {
         eprintln!("Running startup task '{}'", task.name);
-        launch_one(task, client, observed, current)
+        launch_one(task, client, observed, current, None)
             .await
             .with_context(|| format!("running startup task '{}'", task.name))?;
     }
@@ -280,20 +258,74 @@ async fn launch(
     )
     .await
     .context("timed out creating DCP services")??;
-    future::try_join_all(
-        model
+    let resources = model
+        .resources
+        .iter()
+        .filter(|r| r.lifecycle == ResourceLifecycle::Service);
+    future::try_join_all(resources.clone().map(|r| async move {
+        timeout(deadline, launch_one(r, client, observed, current, None))
+            .await
+            .with_context(|| format!("timed out starting resource '{}'", r.name))?
+            .with_context(|| format!("starting resource '{}'", r.name))
+    }))
+    .await?;
+
+    // The Host owns in-flight commands. Disconnecting an HTTP client cannot
+    // interrupt a restart, and shutdown drops all workers before DCP cleanup.
+    let workers = resources
+        .map(|spec| {
+            let mut commands = api.controls.register(&spec.name);
+            async move {
+                while let Some(command) = commands.recv().await {
+                    let operation = apply_action(command.action, spec, api, current);
+                    let result = timeout(deadline, operation).await.unwrap_or_else(|_| {
+                        Err(anyhow!("timed out after {}s", deadline.as_secs()))
+                    });
+                    api.controls.finish(&spec.name, result.is_ok());
+                    let _ = command.reply.send(result);
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    if !workers.is_empty() {
+        eprintln!("Application ready");
+        future::join_all(workers).await;
+    }
+    Ok(())
+}
+
+async fn apply_action(
+    action: Action,
+    spec: &ResourceSpec,
+    api: &Api,
+    current: &Path,
+) -> Result<()> {
+    let (client, observed) = (&api.client, &api.observed);
+    if action == Action::Stop {
+        client.stop_workload(kind(spec), &spec.name).await?;
+        while observed.registered(spec) && !terminal(&observed.status(spec)?.state) {
+            observed.change_or_tick().await;
+        }
+        return Ok(());
+    }
+    // Fail before replacing a working service if a required dependency has
+    // been stopped. The usual TCP probe below still checks real readiness.
+    for reference in &spec.wait_for {
+        let dependency = api
+            .model
             .resources
             .iter()
-            .filter(|r| r.lifecycle == ResourceLifecycle::Service)
-            .map(|r| async move {
-                timeout(deadline, launch_one(r, client, observed, current))
-                    .await
-                    .with_context(|| format!("timed out starting resource '{}'", r.name))?
-                    .with_context(|| format!("starting resource '{}'", r.name))
-            }),
-    )
-    .await?;
-    Ok(())
+            .find(|r| r.name == reference.resource)
+            .expect("validated dependency");
+        if !observed
+            .status(dependency)?
+            .state
+            .eq_ignore_ascii_case("running")
+        {
+            bail!("start '{}' first", dependency.name);
+        }
+    }
+    launch_one(spec, client, observed, current, Some(action)).await
 }
 
 async fn launch_one(
@@ -301,6 +333,7 @@ async fn launch_one(
     client: &DcpClient,
     observed: &Observation,
     current: &Path,
+    action: Option<Action>,
 ) -> Result<()> {
     for reference in &spec.wait_for {
         let service = service_name(&reference.resource, &reference.endpoint);
@@ -332,6 +365,24 @@ async fn launch_one(
         };
         env_vars.push((key.clone(), value));
     }
+    // Preserve the DCP Services and their public addresses. Only remove the
+    // previous workload after its replacement's inputs have been validated.
+    let remove_previous = async {
+        if action.is_some() && observed.registered(spec) {
+            if action == Some(Action::Start) {
+                ensure!(
+                    terminal(&observed.status(spec)?.state),
+                    "resource is no longer stopped"
+                );
+            }
+            client.delete_workload(kind(spec), &spec.name).await?;
+            // Drain the old status before waiting for this name to run again.
+            while observed.registered(spec) {
+                observed.change_or_tick().await;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    };
     match &spec.kind {
         ResourceKindSpec::Container { image } => {
             let ports = spec
@@ -342,6 +393,7 @@ async fn launch_one(
                     EndpointTarget::Dynamic { .. } => bail!("container target ports must be fixed"),
                 })
                 .collect::<Result<Vec<_>>>()?;
+            remove_previous.await?;
             client
                 .create_container(&spec.name, image, &ports, &env_vars)
                 .await?
@@ -355,7 +407,14 @@ async fn launch_one(
             let cwd = cwd
                 .as_ref()
                 .map_or_else(|| current.to_owned(), |path| current.join(path));
-            let program = resolve_program(program, &cwd)?;
+            ensure!(
+                cwd.is_dir(),
+                "working directory for '{}' is unavailable",
+                spec.name
+            );
+            let program = resolve_program(program, &cwd)
+                .with_context(|| format!("executable for '{}' is unavailable", spec.name))?;
+            remove_previous.await?;
             client
                 .create_executable(&spec.name, &program, args, &cwd, &env_vars, &ports)
                 .await?;
@@ -380,8 +439,7 @@ async fn launch_one(
         let status = observed.status(spec)?;
         match status.state.to_ascii_lowercase().as_str() {
             "running" if status.endpoints.len() == spec.endpoints.len() => return Ok(()),
-            "failedtostart" | "failed" | "finished" | "exited" | "terminated" | "notfound"
-            | "unknown" => bail!(
+            state if terminal(state) => bail!(
                 "{}: {}",
                 status.state,
                 status

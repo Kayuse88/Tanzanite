@@ -14,7 +14,7 @@ use tokio::process::Command;
 #[command(
     name = "tanzanite",
     version,
-    about = "Run and inspect a local Tanzanite Host"
+    about = "Run a local Tanzanite Host and manage its resources"
 )]
 struct Cli {
     /// Cargo manifest of the Host package or workspace
@@ -36,18 +36,34 @@ enum Action {
     },
     /// Read a resource's console output
     Logs {
-        /// Resource name as declared in the Host
-        resource: String,
+        #[command(flatten)]
+        target: ResourceTarget,
         /// Continue streaming new output
         #[arg(short, long)]
         follow: bool,
         /// Console output stream
         #[arg(long, value_enum, default_value = "stdout")]
         source: Source,
-        /// Select a specific run ID
-        #[arg(long)]
-        run: Option<String>,
     },
+    /// Start a stopped service in a running Host
+    ///
+    /// Containers are recreated. Data stored only inside the old container may be lost.
+    Start(ResourceTarget),
+    /// Stop one service and leave the Host running
+    Stop(ResourceTarget),
+    /// Restart one service in a running Host
+    ///
+    /// Containers are recreated. Data stored only inside the old container may be lost.
+    Restart(ResourceTarget),
+}
+
+#[derive(Args)]
+struct ResourceTarget {
+    /// Resource name as declared in the Host
+    resource: String,
+    /// Select a specific run ID
+    #[arg(long)]
+    run: Option<String>,
 }
 
 #[derive(Args)]
@@ -95,20 +111,29 @@ async fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Action::Logs {
-            resource,
+            target,
             follow,
             source,
-            run,
         } => {
-            let session = current_session(manifest, run.as_deref()).await?;
+            let session = current_session(manifest, target.run.as_deref()).await?;
             let source = match source {
                 Source::Stdout => "stdout",
                 Source::Stderr => "stderr",
             };
-            session.logs(&resource, follow, source).await?;
+            session.logs(&target.resource, follow, source).await?;
             Ok(0)
         }
+        Action::Start(target) => control(manifest, target, "start").await,
+        Action::Stop(target) => control(manifest, target, "stop").await,
+        Action::Restart(target) => control(manifest, target, "restart").await,
     }
+}
+
+async fn control(manifest: Option<&Path>, target: ResourceTarget, action: &str) -> Result<i32> {
+    let session = current_session(manifest, target.run.as_deref()).await?;
+    session.control(&target.resource, action).await?;
+    println!("{}", target.resource);
+    Ok(0)
 }
 
 async fn current_session(
@@ -219,5 +244,38 @@ async fn termination() -> io::Result<i32> {
     tokio::select! {
         _ = interrupt.recv() => Ok(130),
         _ = ctrl_break.recv() => Ok(130),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_commands_require_one_resource_and_accept_session_selectors() {
+        for action in ["start", "stop", "restart"] {
+            assert!(Cli::try_parse_from(["tanzanite", action]).is_err());
+            assert!(Cli::try_parse_from(["tanzanite", action, "api", "cache"]).is_err());
+            let cli = Cli::try_parse_from([
+                "tanzanite",
+                action,
+                "api",
+                "--run",
+                "my-run",
+                "--manifest-path",
+                "host/Cargo.toml",
+            ])
+            .unwrap();
+            assert_eq!(
+                cli.manifest_path.as_deref(),
+                Some(Path::new("host/Cargo.toml"))
+            );
+            let target = match cli.command {
+                Action::Start(target) | Action::Stop(target) | Action::Restart(target) => target,
+                _ => panic!("expected a service command"),
+            };
+            assert_eq!(target.resource, "api");
+            assert_eq!(target.run.as_deref(), Some("my-run"));
+        }
     }
 }

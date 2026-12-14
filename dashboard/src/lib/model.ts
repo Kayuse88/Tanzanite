@@ -1,4 +1,4 @@
-import type { Resource, Session, Span, Telemetry } from './types.ts';
+import type { Resource, ResourceAction, Session, Span, Telemetry } from './types.ts';
 
 export const sections = [
   'Overview',
@@ -21,9 +21,15 @@ export function workspace(session: Session) {
   return session.workspace.split(/[\\/]/).filter(Boolean).at(-1) || 'Host';
 }
 
+export function transitioning(resource: Resource, action?: ResourceAction): Resource {
+  if (!action) return resource;
+  const state = { start: 'Starting', stop: 'Stopping', restart: 'Restarting' }[action];
+  return { ...resource, state, actions: [], pid: null, message: null };
+}
+
 export function health(resource: Resource) {
   if (/^running$/i.test(resource.state)) return 'running';
-  if (/^starting|pending|waiting|creating/i.test(resource.state)) return 'waiting';
+  if (/^(starting|restarting|stopping|pending|waiting|creating)/i.test(resource.state)) return 'waiting';
   if (
     /fail|error|unhealthy|notfound/i.test(resource.state) ||
     /exit code [1-9]/i.test(resource.message || '')

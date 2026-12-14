@@ -1,3 +1,5 @@
+mod actions;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
@@ -21,12 +23,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::dcp::DcpClient;
 use crate::observe::{kind, Observation};
+pub(crate) use actions::{Action, Controls};
 
 #[derive(Clone)]
 pub(crate) struct Api {
     pub client: DcpClient,
     pub model: Arc<AppModel>,
     pub observed: Arc<Observation>,
+    pub controls: Arc<Controls>,
     pub stop: CancellationToken,
 }
 
@@ -34,6 +38,7 @@ pub(crate) fn router(api: Api, token: &str) -> Router {
     let bearer = format!("Bearer {token}");
     Router::new()
         .route("/v1/resources", get(resources))
+        .route("/v1/resources/{name}/{action}", post(resource_action))
         .route("/v1/logs/{name}", get(logs))
         .route("/v1/stop", post(stop))
         .with_state(api)
@@ -58,6 +63,8 @@ pub(crate) struct ResourceView {
     status: ResourceStatus,
     command: String,
     dependencies: BTreeSet<String>,
+    actions: &'static [Action],
+    generation: u64,
 }
 
 impl ResourceView {
@@ -75,6 +82,8 @@ impl ResourceView {
         Ok(Self {
             status: observed.status(spec)?,
             command,
+            actions: &[],
+            generation: 0,
             dependencies: spec
                 .wait_for
                 .iter()
@@ -94,6 +103,13 @@ async fn resources(
     api.snapshot().map(Json)
 }
 
+async fn resource_action(
+    State(api): State<Api>,
+    Path((name, action)): Path<(String, Action)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    api.act(&name, action).await
+}
+
 #[derive(Deserialize)]
 struct Logs {
     #[serde(default)]
@@ -110,7 +126,7 @@ impl Api {
         self.model
             .resources
             .iter()
-            .map(|spec| ResourceView::new(spec, &self.observed))
+            .map(|spec| self.controls.view(spec, &self.observed))
             .collect::<Result<Vec<_>>>()
             .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
     }
@@ -205,7 +221,8 @@ mod tests {
             json!({
                 "name": "api", "kind": "process", "state": "Pending",
                 "pid": null, "endpoints": {}, "message": null,
-                "command": "server", "dependencies": ["cache", "db", "queue"]
+                "command": "server", "dependencies": ["cache", "db", "queue"],
+                "actions": [], "generation": 0
             })
         );
         // The existing CLI decodes this same payload as ResourceStatus.

@@ -1,10 +1,12 @@
 <script lang="ts">
   import { ArrowRight, Star, SquareTerminal, Logs, Waypoints, ChartSpline } from '@lucide/svelte';
-  import type { Resource } from './types';
+  import type { Snippet } from 'svelte';
+  import type { Resource, ResourceAction } from './types';
   import { health, type Navigate } from './model';
   import Modal from './Modal.svelte';
   import Endpoint from './Endpoint.svelte';
   import ResourceIcon from './ResourceIcon.svelte';
+  import ResourceActions from './ResourceActions.svelte';
 
   let {
     resource,
@@ -14,7 +16,9 @@
     pinned,
     pin,
     resources,
-    inspect
+    inspect,
+    execute,
+    children
   }: {
     resource: Resource;
     demo: boolean;
@@ -24,6 +28,8 @@
     pin: () => void;
     resources: Resource[];
     inspect: (r: Resource) => void;
+    execute: (resource: Resource, action: ResourceAction) => void;
+    children: Snippet;
   } = $props();
   const links = [
     ['Console logs', SquareTerminal],
@@ -40,6 +46,8 @@
       ><Star size={18} fill={pinned ? 'var(--accent)' : 'none'} /></button
     >
   </div>
+  <ResourceActions {resource} {execute} />
+  {@render children()}
   <dl>
     <dt>Status</dt>
     <dd><span class={'status ' + health(resource)}><i></i>{resource.state}</span></dd>

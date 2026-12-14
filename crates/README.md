@@ -41,6 +41,8 @@ Run `tanzanite run` in the project directory. For a long-running service, try [H
 
 The dashboard opens automatically for local services. Use `tanzanite run --no-open` to skip the browser or `--no-dashboard` to disable the dashboard and telemetry receiver.
 
+After startup, use the dashboard’s **Resources** list or run `tanzanite stop web`, `tanzanite start web` or `tanzanite restart web` to control one service. Other services keep running and published addresses stay the same. One-off tasks are excluded. Starting or restarting a container recreates it and may discard data stored inside it.
+
 ## Choose an integration
 
 Add the crates you need alongside `tanzanite-host`. Keep the Host and its integrations on the same release line, for example `cargo add tanzanite-rust@0.2`.

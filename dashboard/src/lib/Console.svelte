@@ -20,6 +20,7 @@
   } = $props();
   let id = $derived(session?.id);
   let selected = $derived(service || session?.resources[0]?.name || '');
+  let generation = $derived(session?.resources.find((r) => r.name === selected)?.generation);
   let source = $state('stdout');
   let wrap = $state(true);
   let tail = $state(true);
@@ -61,7 +62,8 @@
   }
   $effect(() => {
     const controller = new AbortController();
-    // Either refresh button opens a fresh stream, independent of resource polling.
+    // Reconnect when DCP replaces this workload, even for containers without a PID.
+    void generation;
     void attempt;
     void consoleReload;
     failure = '';

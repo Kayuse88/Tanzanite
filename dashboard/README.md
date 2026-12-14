@@ -8,11 +8,13 @@ cargo run -p hello-http
 
 Local service runs open the browser by default. Use `tanzanite run --no-open` or `TANZANITE_DASHBOARD_OPEN=0` to suppress the browser. Use `tanzanite run --no-dashboard` to skip the dashboard and its OpenTelemetry receiver. The dashboard is embedded in `tanzanite-host`. Running it requires no Node.js installation.
 
-Treat the printed URL as a credential. Its fragment contains a separate dashboard token that lets the browser read the session and stop the Host. The page removes the fragment and saves the token in tab-scoped session storage for reloads. To open a fresh tab, use the full URL from the terminal. Each new run gets its own URL.
+Treat the printed URL as a credential. Its fragment contains a separate dashboard token that lets the browser read the session, control individual resources and stop the Host. The page removes the fragment and saves the token in tab-scoped session storage for reloads. To open a fresh tab, use the full URL from the terminal. Each new run gets its own URL.
 
 ## Inspect a session
 
 - Choose a resource to see its status, endpoints, PID and dependencies. The graph shows readiness waits and endpoint references. Drag to pan, use the zoom controls, and select the percentage to fit the graph.
+- After the Host is ready, use **Actions** in the resource list or open a resource’s details from the list or graph. **Stop** and **Restart** affect only the selected service. **Start** brings back a stopped or exited service. Startup tasks run once and have no controls.
+- Services keep their published addresses. Other services keep running and may see connection failures while a dependency is down. Starting or restarting a container recreates it and can discard files written inside it. The dashboard asks for confirmation first.
 - Open **Console logs** to follow stdout or stderr. Pause updates to read a snapshot. Download the visible results or use **⌘ K** or **Ctrl K** to jump to a resource or page.
 - Use **Session actions** in the header to export the current resource list and telemetry window as JSON or stop the whole session after confirmation. The snapshot excludes raw console output. Export anything you need before stopping.
 - **Overview** shows request statistics when traces arrive. Otherwise, it shows running resources, endpoint count and uptime. P95 is the nearest-rank 95th percentile of observed trace duration. A trace counts as failed if any span reports an error. Resource activity bars show span and structured log counts relative to that resource’s peak.

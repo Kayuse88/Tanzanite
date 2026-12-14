@@ -1,4 +1,4 @@
-import type { Resource, Session, Telemetry } from './types.ts';
+import type { Resource, ResourceAction, Session, Telemetry } from './types.ts';
 
 // A local, deterministic session for exploring the UI before starting a Host.
 function resource(
@@ -15,9 +15,28 @@ function resource(
     command,
     pid,
     state: 'Running',
+    actions: ['stop', 'restart'],
     endpoints: port ? { [protocol]: 'localhost:' + port } : {},
     dependencies,
     message: null
+  };
+}
+
+export function demoAction(session: Session, name: string, action: ResourceAction): Session {
+  const running = action !== 'stop';
+  return {
+    ...session,
+    resources: session.resources.map((r, index) => {
+      if (r.name !== name || !r.actions.includes(action)) return r;
+      const generation = (r.generation ?? 0) + Number(running);
+      return {
+        ...r,
+        generation,
+        state: running ? 'Running' : 'Stopped',
+        actions: running ? ['stop', 'restart'] : ['start'],
+        pid: running && r.kind === 'process' ? 11000 + generation * 100 + index : null
+      };
+    })
   };
 }
 

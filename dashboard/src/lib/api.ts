@@ -1,3 +1,5 @@
+import type { ResourceAction } from './types.ts';
+
 // A dashboard token is scoped to one Host and this browser tab. Only the
 // first visit includes it in the URL. A refresh can recover it from storage.
 const storageKey = 'tanzanite.dashboard.token';
@@ -17,7 +19,7 @@ export async function api(path: `/api/${string}`, options: RequestInit = {}) {
   if (!token) throw new Error('Missing dashboard token');
   const headers = new Headers(options.headers);
   headers.set('x-tanzanite-token', token);
-  // Preserve the same-origin POST header checked by the shutdown route.
+  if (options.method === 'POST') headers.set('x-tanzanite', 'dashboard');
   return fetch(path, {
     ...options,
     headers,
@@ -26,4 +28,12 @@ export async function api(path: `/api/${string}`, options: RequestInit = {}) {
     redirect: 'error',
     cache: 'no-store'
   });
+}
+
+export async function controlResource(id: string, name: string, action: ResourceAction) {
+  const response = await api(
+    `/api/sessions/${encodeURIComponent(id)}/resources/${encodeURIComponent(name)}/${action}`,
+    { method: 'POST' }
+  );
+  if (!response.ok) throw new Error((await response.text()).trim() || `Host returned HTTP ${response.status}.`);
 }

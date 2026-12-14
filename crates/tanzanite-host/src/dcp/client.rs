@@ -254,8 +254,8 @@ impl DcpClient {
         }
         let body =
             json!({"apiVersion": API, "kind":kind.singular(),"metadata":metadata,"spec":spec});
-        // A lost POST response is ambiguous. Propagate the failure and clean up the
-        // entire isolated session; retrying a create could duplicate a workload.
+        // A lost POST response is ambiguous. Let the caller observe the outcome
+        // instead of retrying a create that could duplicate a workload.
         Self::send(
             self.http
                 .post(self.url(kind, None, None))
@@ -264,6 +264,35 @@ impl DcpClient {
         )
         .await
         .with_context(|| format!("register {} {name}", kind.singular()))?;
+        Ok(())
+    }
+
+    pub(crate) async fn stop_workload(&self, kind: Kind, name: &str) -> Result<()> {
+        // Leave the workload registered so its last console output stays readable.
+        Self::send(
+            self.http
+                .patch(self.url(kind, Some(name), None))
+                .timeout(REQUEST_TIMEOUT)
+                .header(header::CONTENT_TYPE, "application/json-patch+json")
+                .json(&json!([{"op": "add", "path": "/spec/stop", "value": true}])),
+        )
+        .await
+        .with_context(|| format!("stop {} {name}", kind.singular()))?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_workload(&self, kind: Kind, name: &str) -> Result<()> {
+        let response = self
+            .http
+            .delete(self.url(kind, Some(name), None))
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await?;
+        if response.status() != StatusCode::NOT_FOUND {
+            response
+                .error_for_status()
+                .with_context(|| format!("remove {} {name}", kind.singular()))?;
+        }
         Ok(())
     }
 

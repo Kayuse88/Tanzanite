@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,6 +13,14 @@ pub struct ActiveSession {
     pub descriptor: SessionDescriptor,
     pub resources: Vec<ResourceStatus>,
     client: Client,
+}
+
+fn host_url(address: SocketAddr, segments: &[&str]) -> Result<Url> {
+    let mut url = Url::parse(&format!("http://{address}/v1"))?;
+    url.path_segments_mut()
+        .expect("HTTP URL supports path segments")
+        .extend(segments);
+    Ok(url)
 }
 
 pub async fn select(workspace: Option<&Path>, run: Option<&str>) -> Result<ActiveSession> {
@@ -46,7 +55,7 @@ pub async fn select(workspace: Option<&Path>, run: Option<&str>) -> Result<Activ
         // A hard exit can leave an old descriptor. Probe the authenticated Host
         // endpoint before offering a session for selection.
         let request = client
-            .get(format!("http://{}/v1/resources", session.address))
+            .get(host_url(session.address, &["resources"])?)
             .bearer_auth(&session.token)
             .timeout(Duration::from_secs(4));
         let response = match request.send().await {
@@ -128,15 +137,26 @@ impl ActiveSession {
         }
     }
 
-    pub async fn logs(&self, name: &str, follow: bool, source: &str) -> Result<()> {
-        let mut url = Url::parse(&format!("http://{}/v1/logs/", self.descriptor.address))?;
-        url.path_segments_mut()
-            .expect("HTTP URL supports path segments")
-            .pop_if_empty()
-            .push(name);
+    pub async fn control(&self, name: &str, action: &str) -> Result<()> {
+        // The Host owns the resource timeout, which can exceed the session probe timeout.
         let response = self
             .client
-            .get(url)
+            .post(host_url(
+                self.descriptor.address,
+                &["resources", name, action],
+            )?)
+            .bearer_auth(&self.descriptor.token)
+            .send()
+            .await
+            .with_context(|| format!("could not {action} resource '{name}'"))?;
+        checked(response).await?;
+        Ok(())
+    }
+
+    pub async fn logs(&self, name: &str, follow: bool, source: &str) -> Result<()> {
+        let response = self
+            .client
+            .get(host_url(self.descriptor.address, &["logs", name])?)
             .bearer_auth(&self.descriptor.token)
             .query(&[
                 ("follow", if follow { "true" } else { "false" }),
@@ -155,5 +175,20 @@ impl ActiveSession {
             output.flush().await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_name_is_one_path_segment() {
+        let address = "127.0.0.1:12345".parse().unwrap();
+        let url = host_url(address, &["resources", "../stop?x#y", "start"]).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:12345/v1/resources/..%2Fstop%3Fx%23y/start"
+        );
     }
 }

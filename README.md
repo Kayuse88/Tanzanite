@@ -51,9 +51,26 @@ curl http://127.0.0.1:51342/
 
 The response is `Hello from Tanzanite!`, and the server logs show `GET /`. Use `logs web --follow` to stream new output. If you have several runs in the workspace, pass `--run <id>` to `ps` or `logs`. Press Ctrl+C in the first terminal to stop the session and its resources.
 
+## Control one resource
+
+Once the Host prints `Application ready`, open **Resources** in the dashboard or use a second terminal. For the HTTP example, these commands control just `web`.
+
+```sh
+tanzanite stop web
+tanzanite ps
+tanzanite start web
+tanzanite restart web
+```
+
+Use **Stop** or **Restart** for a running service and **Start** for a stopped or exited service. The CLI also works with `--no-dashboard`. Select a specific Host with `--manifest-path <path>` or a specific run with `--run <id>`.
+
+The Host keeps the published endpoint addresses and leaves other resources running. Clients may see connection failures while a dependency is down. Start any stopped `wait_for_tcp` dependencies first. A restart uses the prepared executable and checks readiness again. It skips project builds and one-off startup tasks. Stopping a service keeps its last console output available until the next start.
+
+**Container data** can be lost when you start or restart a container. Tanzanite creates a new container from the declared image. Save any data you need outside the container first.
+
 ## Local dashboard
 
-The Host serves a [local dashboard](dashboard/README.md) on a dynamically assigned loopback port. Local service runs open a browser automatically. CI, SSH, Linux sessions without a display and runs containing only startup tasks skip the browser by default. The full **Dashboard** URL printed at startup includes a token for inspecting and stopping the Host. Keep it private. The dashboard shuts down with the Host.
+The Host serves a [local dashboard](dashboard/README.md) on a dynamically assigned loopback port. Local service runs open a browser automatically. CI, SSH, Linux sessions without a display and runs containing only startup tasks skip the browser by default. The full **Dashboard** URL printed at startup includes a token for inspecting the session, controlling resources and stopping the Host. Keep it private. The dashboard shuts down with the Host.
 
 | Command | Behavior |
 | --- | --- |
@@ -236,7 +253,7 @@ Packaged releases work with the default settings. You can use the following sett
 | `TANZANITE_DCP_AUTO_INSTALL` | Set to `0` to prevent downloading DCP on a cache miss. Defaults to `1`. |
 | `TANZANITE_CACHE_DIR` | Overrides the user-specific cache directory for the bundled DCP and the Host’s verified NuGet package. Defaults to `~/Library/Caches/tanzanite` on macOS, `$XDG_CACHE_HOME/tanzanite` or `~/.cache/tanzanite` on Linux, and `%LOCALAPPDATA%\tanzanite` on Windows. |
 | `TANZANITE_RUNTIME_DIR` | Sets the user-specific absolute path for session registration files for running Hosts. |
-| `TANZANITE_RESOURCE_TIMEOUT_SECS` | Sets the resource startup timeout. Defaults to 120 seconds. |
+| `TANZANITE_RESOURCE_TIMEOUT_SECS` | Sets the timeout for service startup and each individual resource command. Defaults to 120 seconds. |
 | `TANZANITE_DASHBOARD` | Set to `0` to disable the dashboard and its OTLP receiver. Defaults to `1`. |
 | `TANZANITE_DASHBOARD_OPEN` | Set to `0` to suppress the browser or `1` to force it open. Unset uses [local dashboard defaults](#local-dashboard). CLI flags override environment settings. |
 

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import { dev as demo } from '$app/environment';
   import { pushState, replaceState } from '$app/navigation';
   import {
@@ -24,22 +25,24 @@
     CircleStop,
     Radio,
     ArrowRight,
+    X,
     Download,
     Monitor
   } from '@lucide/svelte';
-  import type { Resource, Session, Telemetry } from '$lib/types';
+  import type { Resource, ResourceAction, Session, Telemetry } from '$lib/types';
   import {
     sections,
     ranges,
     groupTraces,
+    transitioning,
     workspace,
     selectTelemetry,
     download,
     type Section,
     type Navigate
   } from '$lib/model';
-  import { exampleSession, demoTelemetry } from '$lib/demo';
-  import { api, connect } from '$lib/api';
+  import { exampleSession, demoAction, demoTelemetry } from '$lib/demo';
+  import { api, connect, controlResource } from '$lib/api';
   import mark from '$lib/mark.svg?inline';
   import Overview from '$lib/Overview.svelte';
   import ResourceIcon from '$lib/ResourceIcon.svelte';
@@ -60,9 +63,17 @@
   let service = $state('');
   let trace = $state('');
   let mode = $state('all');
-  let session = $state.raw<Session>();
+  const pending = new SvelteMap<string, ResourceAction>();
+  const actionErrors = new SvelteMap<string, string>();
+  let snapshot = $state.raw<Session>();
+  let session = $derived(
+    snapshot && pending.size
+      ? { ...snapshot, resources: snapshot.resources.map((r) => transitioning(r, pending.get(r.name))) }
+      : snapshot
+  );
   let source = $state.raw<Telemetry>(empty);
-  let busy = $state(false);
+  let loading = $state.raw<Promise<void>>();
+  let busy = $derived(!!loading);
   let consoleReload = $state(0);
   let failure = $state('');
   let paused = $state(false);
@@ -126,14 +137,16 @@
       // Keep settings in memory if browser storage is disabled.
     }
   }
-  async function load() {
-    if (busy || stopped) return;
+  function load() {
+    return (loading ??= refreshSession().finally(() => (loading = undefined)));
+  }
+  async function refreshSession() {
+    if (stopped) return;
     if (demo) {
       now = Date.now();
-      session ??= exampleSession(now);
+      snapshot ??= exampleSession(now);
       return;
     }
-    busy = true;
     try {
       const [list, signals] = await Promise.all([
         api('/api/sessions'),
@@ -144,7 +157,7 @@
       const payload: Telemetry = await signals.json();
       if (!active || (session && session.id !== active.id)) throw new Error();
       if (stopped) return;
-      session = active;
+      snapshot = active;
       source = payload;
       now = Date.now();
       failure = '';
@@ -152,8 +165,28 @@
       if (!stopped) {
         failure = 'Host unavailable. Reopen the full dashboard URL printed in your terminal.';
       }
+    }
+  }
+  async function execute(resource: Resource, action: ResourceAction) {
+    const { name } = resource;
+    if (!snapshot || stopping || stopped || pending.has(name) || !resource.actions.includes(action)) return;
+    pending.set(name, action);
+    actionErrors.delete(name);
+    try {
+      if (demo) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        snapshot = demoAction(snapshot, name, action);
+      } else {
+        await controlResource(snapshot.id, name, action);
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Check the Host and try again.';
+      actionErrors.set(name, `Could not ${action} ${name}. ${reason}`);
     } finally {
-      busy = false;
+      // A poll already in flight can still contain the previous PID and actions.
+      await loading;
+      await load();
+      pending.delete(name);
     }
   }
   function togglePause() {
@@ -179,15 +212,12 @@
     if (!session || demo || stopping) return;
     stopping = true;
     try {
-      const response = await api(`/api/sessions/${session.id}/stop`, {
-        method: 'POST',
-        headers: { 'x-tanzanite': 'dashboard' }
-      });
+      const response = await api(`/api/sessions/${session.id}/stop`, { method: 'POST' });
       if (!response.ok) throw new Error();
       close();
       stopped = true;
       failure = '';
-      session = undefined;
+      snapshot = undefined;
       source = empty;
       connect('');
     } catch {
@@ -227,6 +257,14 @@
   <link rel="icon" href={mark} />
 </svelte:head>
 <svelte:window onkeydown={shortcut} onpopstate={fromLocation} />
+{#snippet actionError(name: string, message: string)}
+  <div role="alert" class="notice" style="overflow-wrap: anywhere; margin-top: 12px">
+    {message}
+    <button class="icon" aria-label="Dismiss error" onclick={() => actionErrors.delete(name)}>
+      <X size={16} />
+    </button>
+  </div>
+{/snippet}
 <div class="app" class:collapsed class:mobile class:compact>
   {#if mobile}<button class="scrim" aria-label="Close menu" onclick={() => (mobile = false)}></button>{/if}
   <aside>
@@ -328,6 +366,9 @@
         {:else if !session}
           <div class="empty">Connecting to Tanzanite…</div>
         {:else}
+          {#each actionErrors as [name, message]}
+            {#if detail !== name}{@render actionError(name, message)}{/if}
+          {/each}
           {#if page !== 'Resources'}
             <div class="title-row">
               <h1>{page}</h1>
@@ -367,7 +408,7 @@
                 }}
               />
             {/if}
-            <Resources {resources} {inspect} {data} {start} {end} {demo} overview={page === 'Overview'} />
+            <Resources {resources} {inspect} {execute} {data} {start} {end} {demo} overview={page === 'Overview'} />
             {#if page === 'Overview'}
               <section class="recent">
                 <div class="section-line">
@@ -419,12 +460,15 @@
     {resources}
     {resource}
     {inspect}
+    {execute}
     {demo}
     {close}
     {navigate}
     {pin}
     pinned={pins.includes(resource.name)}
-  />
+  >
+    {#if actionErrors.has(detail)}{@render actionError(detail, actionErrors.get(detail)!)}{/if}
+  </ResourceDetails>
 {:else if modal === 'actions'}
   <Modal title="Session actions" {close}>
     {#if session}

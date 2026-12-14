@@ -94,13 +94,85 @@ async fn ready_endpoints(
                         .error_for_status()?
                         .text()
                         .await?;
-                    assert_eq!(reply, "PONG\n");
+                    ensure!(reply == "PONG\n");
+                    check_cache_controls(cli, runtime, run_id, &ps, &client, api, redis).await?;
                     return Ok((run_id.to_owned(), [api, backend, redis]));
                 }
             }
         }
         sleep(Duration::from_millis(200)).await;
     }
+}
+
+async fn check_cache_controls(
+    cli: &Path,
+    runtime: &Path,
+    run: &str,
+    original: &str,
+    client: &reqwest::Client,
+    api: SocketAddr,
+    redis: SocketAddr,
+) -> Result<()> {
+    let api_row = original
+        .lines()
+        .find(|line| line.starts_with("api "))
+        .context("missing API process")?;
+    for action in ["stop", "start", "restart"] {
+        support::checked(
+            command(cli, runtime).args([action, "cache", "--run", run]),
+            QUERY_LIMIT,
+        )
+        .await?;
+        let ps = support::checked(
+            command(cli, runtime).args(["ps", "--run", run]),
+            QUERY_LIMIT,
+        )
+        .await?;
+        ensure!(
+            ps.lines().any(|line| line == api_row),
+            "API changed after {action}: {ps}"
+        );
+        if action == "stop" {
+            ensure!(
+                ps.lines().any(|line| line.split_whitespace().take(3).eq([
+                    "cache",
+                    "container",
+                    "Stopped"
+                ])),
+                "{ps}"
+            );
+            let blocked = support::run(
+                command(cli, runtime).args(["restart", "api", "--run", run]),
+                QUERY_LIMIT,
+            )
+            .await?;
+            ensure!(
+                !blocked.status.success()
+                    && String::from_utf8_lossy(&blocked.stderr).contains("cache"),
+                "restarting the API should require its stopped dependency"
+            );
+            continue;
+        }
+        ensure!(
+            running_endpoint(&ps, "cache", "container", "redis=") == Some(redis),
+            "{ps}"
+        );
+        // The existing API process must still reach the new container through
+        // the address injected before any of these commands.
+        timeout(QUERY_LIMIT, async {
+            loop {
+                if let Ok(response) = client.get(format!("http://{api}/ping")).send().await {
+                    if response.text().await.is_ok_and(|text| text == "PONG\n") {
+                        break;
+                    }
+                }
+                sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("Redis never recovered after {action}"))?;
+    }
+    Ok(())
 }
 
 async fn healthy_run(cli: &Path, runtime: &Path, trace: &Path) -> Result<()> {

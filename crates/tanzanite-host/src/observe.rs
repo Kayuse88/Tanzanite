@@ -23,6 +23,20 @@ pub(crate) fn kind(spec: &ResourceSpec) -> Kind {
     }
 }
 
+pub(crate) fn terminal(state: &str) -> bool {
+    matches!(
+        state.to_ascii_lowercase().as_str(),
+        "finished"
+            | "exited"
+            | "failed"
+            | "failedtostart"
+            | "terminated"
+            | "notfound"
+            | "unknown"
+            | "stopped"
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct Observation {
     // Each resource kind has exactly one writer, which replaces its full snapshot
@@ -131,6 +145,14 @@ impl Observation {
         Ok(None)
     }
 
+    pub(crate) fn registered(&self, spec: &ResourceSpec) -> bool {
+        self.objects
+            .read()
+            .unwrap()
+            .get(&kind(spec))
+            .is_some_and(|items| items.contains_key(&spec.name))
+    }
+
     pub(crate) fn status(&self, spec: &ResourceSpec) -> Result<ResourceStatus> {
         let kind = kind(spec);
         let objects = self.objects.read().unwrap();
@@ -152,6 +174,10 @@ impl Observation {
         };
         if spec.lifecycle == ResourceLifecycle::StartupTask {
             status.kind = "task".into();
+        } else if obj.is_some_and(|obj| obj["spec"]["stop"] == true) && terminal(&status.state) {
+            // DCP reports intentional stops as a process or container exit.
+            status.state = "Stopped".into();
+            status.message = None;
         }
         if let Some(services) = objects.get(&Kind::Service) {
             for ep in &spec.endpoints {
@@ -205,6 +231,36 @@ fn name(obj: &Value) -> Result<&str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn intentional_stops_are_distinct_from_failed_exits() {
+        let mut host = crate::Host::new();
+        host.add_container("cache", "redis:7");
+        let spec = &host.model().resources[0];
+        let observed = Observation::default();
+        for (stop, state, expected) in [
+            (false, "Exited", "Exited"),
+            (true, "Stopping", "Stopping"),
+            (true, "Exited", "Stopped"),
+        ] {
+            observed
+                .objects
+                .write()
+                .unwrap()
+                .entry(Kind::Container)
+                .or_default()
+                .insert(
+                    spec.name.clone(),
+                    json!({
+                        "metadata": {"name": "cache"}, "spec": {"stop": stop},
+                        "status": {"state": state, "exitCode": 137}
+                    }),
+                );
+            let status = observed.status(spec).unwrap();
+            assert_eq!(status.state, expected);
+            assert_eq!(status.message.is_none(), expected == "Stopped");
+        }
+    }
 
     #[test]
     fn startup_task_requires_a_successful_terminal_exit() {

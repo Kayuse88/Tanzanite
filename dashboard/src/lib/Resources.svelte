@@ -12,10 +12,11 @@
     ChevronDown
   } from '@lucide/svelte';
   import ResourceIcon from './ResourceIcon.svelte';
+  import ResourceActions from './ResourceActions.svelte';
   import Graph from './Graph.svelte';
   import Endpoint from './Endpoint.svelte';
   import { buckets, health } from './model';
-  import type { Resource, Telemetry } from './types';
+  import type { Resource, ResourceAction, Telemetry } from './types';
 
   let {
     resources,
@@ -24,6 +25,7 @@
     end,
     demo,
     inspect,
+    execute,
     overview = false
   }: {
     resources: Resource[];
@@ -32,6 +34,7 @@
     end: number;
     demo: boolean;
     inspect: (r: Resource) => void;
+    execute: (resource: Resource, action: ResourceAction) => void;
     overview?: boolean;
   } = $props();
   let graph = $state(false);
@@ -162,7 +165,7 @@
           {/each}
           <th class="endpoint">Endpoint</th>
           <th class="activity" title="Spans and log records in the selected interval">Activity</th>
-          <th class="more" aria-label="Details"></th>
+          <th class="more">Actions</th>
         </tr>
       </thead>
       <tbody>
@@ -206,13 +209,17 @@
                 </div>
               {/if}
             </td>
-            <td class="more"
-              ><button
-                class="icon"
-                aria-label={'Actions for ' + resource.name}
-                onclick={() => inspect(resource)}><MoreHorizontal size={17} /></button
-              ></td
-            >
+            <td class="more">
+              <div class="controls">
+                <ResourceActions {resource} {execute} compact />
+                <button
+                  class="icon"
+                  aria-label={'Details for ' + resource.name}
+                  title="Resource details"
+                  onclick={() => inspect(resource)}><MoreHorizontal size={17} /></button
+                >
+              </div>
+            </td>
           </tr>
         {/each}
       </tbody>
@@ -240,8 +247,19 @@
     width: 15%;
   }
   .more {
-    width: 47px;
+    width: 106px;
     padding-left: 0;
+    white-space: normal;
+  }
+  th.more {
+    text-align: right;
+  }
+  .controls {
+    position: relative;
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 2px;
   }
   th button,
   .type,
@@ -280,14 +298,12 @@
     text-overflow: ellipsis;
   }
   td.endpoint,
-  td.more,
   .activity-bars {
     position: relative;
     pointer-events: none;
   }
   td.endpoint :global(button),
   td.endpoint :global(a),
-  td.more button,
   .activity-bars {
     pointer-events: auto;
   }
@@ -342,14 +358,13 @@
       display: none;
     }
     .name {
-      width: 52%;
-    }
-    .state {
       width: auto;
     }
+    .state {
+      width: 90px;
+    }
     .more {
-      width: 33px;
-      padding: 0;
+      width: 94px;
     }
     .identity {
       gap: 8px;

@@ -5,13 +5,89 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
-use reqwest::{Client, Url};
+use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use tanzanite::SessionDescriptor;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
+
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(150);
+
+async fn check_web_controls(
+    client: &Client,
+    session: &SessionDescriptor,
+    control: impl std::ops::AsyncFn(&str) -> Result<()>,
+) -> Result<()> {
+    let api = format!("http://{}/v1/resources", session.address);
+    let denied = client.post(format!("{api}/web/stop")).send().await?;
+    ensure!(denied.status() == StatusCode::UNAUTHORIZED);
+    let snapshot = async || -> Result<Value> {
+        let resources: Vec<Value> = client
+            .get(&api)
+            .bearer_auth(&session.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        resources
+            .into_iter()
+            .find(|resource| resource["name"] == "web")
+            .context("web disappeared from the running Host")
+    };
+    let web = snapshot().await?;
+    let endpoint = web["endpoints"]["http"]
+        .as_str()
+        .context("missing HTTP address")?;
+    let mut pid = web["pid"].as_u64().context("missing original PID")?;
+    for action in ["restart", "stop", "start"] {
+        control(action).await?;
+        let current = snapshot().await?;
+        let actions = current["actions"].as_array().context("missing actions")?;
+        if action == "stop" {
+            ensure!(current["state"] == "Stopped" && current["pid"].is_null());
+            ensure!(actions.iter().any(|a| a == "start"));
+            let output = client
+                .get(format!("http://{}/v1/logs/web", session.address))
+                .bearer_auth(&session.token)
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+            ensure!(output.contains("Listening on"), "lost web logs on stop");
+            continue;
+        }
+        ensure!(current["state"] == "Running");
+        ensure!(current["generation"] == if action == "restart" { 1 } else { 2 });
+        ensure!(actions.iter().any(|a| a == "stop") && actions.iter().any(|a| a == "restart"));
+        let next = current["pid"].as_u64().context("missing new PID")?;
+        ensure!(next != pid, "{action} reused web's previous PID");
+        pid = next;
+        ensure!(current["endpoints"]["http"] == endpoint);
+        // DCP can report Running before the new process starts accepting requests.
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok(response) = client.get(format!("http://{endpoint}/")).send().await {
+                    if response.status().is_success()
+                        && response
+                            .text()
+                            .await
+                            .is_ok_and(|text| text == "Hello from Tanzanite!\n")
+                    {
+                        break;
+                    }
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("web did not respond at its original address after {action}"))?;
+    }
+    Ok(())
+}
 
 async fn check_and_stop_dashboard(
     client: &Client,
@@ -59,11 +135,45 @@ async fn check_and_stop_dashboard(
     ensure!(web["name"] == "web" && web["state"] == "Running");
     ensure!(web["endpoints"]["http"].is_string());
 
-    client
-        .post(url.join(&format!("/api/sessions/{}/stop", session.run_id))?)
-        .header("origin", url.origin().ascii_serialization())
+    let origin = url.origin().ascii_serialization();
+    let post = |run: &str, path: &str| {
+        client
+            .post(format!("{origin}/api/sessions/{run}/{path}"))
+            .header("origin", &origin)
+            .header("x-tanzanite", "dashboard")
+            .timeout(CONTROL_TIMEOUT)
+    };
+    let id = session.run_id.as_str();
+    let denied = post(id, "resources/web/stop").send().await?;
+    ensure!(denied.status() == StatusCode::UNAUTHORIZED);
+    for (run, path, expected) in [
+        ("wrong-run", "resources/web/stop", StatusCode::NOT_FOUND),
+        (id, "resources/missing/stop", StatusCode::NOT_FOUND),
+        (id, "resources/web/start", StatusCode::CONFLICT),
+    ] {
+        let response = post(run, path)
+            .header("x-tanzanite-token", token)
+            .send()
+            .await?;
+        ensure!(
+            response.status() == expected,
+            "unexpected response to {path}: {}",
+            response.status()
+        );
+    }
+    check_web_controls(client, session, async |action| {
+        let response = post(id, &format!("resources/web/{action}"))
+            .header("x-tanzanite-token", token)
+            .send()
+            .await?
+            .error_for_status()?;
+        ensure!(response.status() == StatusCode::NO_CONTENT);
+        Ok(())
+    })
+    .await?;
+
+    post(id, "stop")
         .header("x-tanzanite-token", token)
-        .header("x-tanzanite", "dashboard")
         .send()
         .await?
         .error_for_status()?;
@@ -116,6 +226,21 @@ async fn run_example(enabled: bool) -> Result<()> {
     if let Some(url) = &dashboard {
         check_and_stop_dashboard(&client, url, &session).await?;
     } else {
+        check_web_controls(&client, &session, async |action| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_tanzanite"));
+            cmd.env("TANZANITE_RUNTIME_DIR", &runtime)
+                .args([action, "web", "--run", &session.run_id])
+                .kill_on_drop(true);
+            let output = timeout(CONTROL_TIMEOUT, cmd.output()).await??;
+            ensure!(
+                output.status.success(),
+                "tanzanite {action} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            ensure!(output.stdout.trim_ascii() == b"web");
+            Ok(())
+        })
+        .await?;
         client
             .post(format!("http://{}/v1/stop", session.address))
             .bearer_auth(&session.token)
