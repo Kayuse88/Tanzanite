@@ -25,7 +25,7 @@ For existing projects, follow the [0.1 migration steps](crates/README.md#upgrade
 
 ## Run a packaged release
 
-The Hello HTTP example needs stable Rust and Cargo. Each platform package includes the CLI and DCP **0.27.3**. If you already have a package, extract it and use its `tanzanite` executable (`tanzanite.exe` on Windows).
+The Hello HTTP example needs stable Rust and Cargo. Each platform package includes the CLI and DCP **0.27.3**. Download the archive and matching `.sha256` file for your [platform](#build-a-release-package) from [GitHub Releases](https://github.com/Kayuse88/Tanzanite/releases). Verify the checksum before extracting the archive and running `tanzanite` (`tanzanite.exe` on Windows). For example, on Apple Silicon, run `shasum -a 256 -c tanzanite-aarch64-apple-darwin.tar.gz.sha256` in the download directory.
 
 To build the package from a checkout, use Python 3 and the Rust toolchain for your platform. The following commands run from the repository root on Apple Silicon. For other platforms, choose a target from the [release target table](#build-a-release-package).
 
@@ -241,7 +241,43 @@ The packaging script downloads version 17.0.0 of the Microsoft NuGet package for
 | Linux (musl) | `x86_64-unknown-linux-musl` |
 | Windows | `aarch64-pc-windows-msvc`, `x86_64-pc-windows-msvc` |
 
-Windows cross-compilation also supports the corresponding `*-pc-windows-gnullvm` targets. The packaging workflow builds release packages in native environments and verifies that a Host runs. It runs on tags, manual dispatch, and packaging-related pull requests. [Packaging workflow](.github/workflows/package.yml)
+Windows cross-compilation also supports the corresponding `*-pc-windows-gnullvm` targets.
+
+## Publish a release
+
+| Trigger | Workflow | What runs |
+| --- | --- | --- |
+| Pull request or push to `main` | [CI](.github/workflows/ci.yml) | Rust formatting, Clippy, workspace tests and Python packaging tests. The dashboard runs its checks, tests and build in parallel. |
+| **Actions → Package and release Tanzanite → Run workflow** | [Package and release](.github/workflows/package.yml) | Workspace and packaging tests, a crates.io dry run, and a Host smoke test for each of the seven CLI archives. Nothing is published. |
+| Push a stable version tag such as `v0.2.1` | [Package and release](.github/workflows/package.yml) | The same package checks, followed by publication to crates.io and GitHub Releases. |
+
+### One-time setup
+
+GitHub issues a [job token](https://docs.github.com/en/actions/concepts/security/github_token) for the release. The crates.io job uses [Trusted Publishing](https://crates.io/docs/trusted-publishing) to obtain a short-lived token. Leave repository and environment secrets empty for this workflow.
+
+1. In [GitHub environments](https://github.com/Kayuse88/Tanzanite/settings/environments), create `crates-io`. Under **Deployment branches and tags**, choose **Selected branches and tags**, add a **Tag** rule for `v*.*.*` and save it. To approve each release manually, enable **Required reviewers**. Limit who can create, move or delete release tags with a [tag ruleset](https://github.com/Kayuse88/Tanzanite/settings/rules).
+2. As a crate owner, open **Settings → Trusted Publishing** for each crate below. Add a publisher with these values. The environment field binds the publisher to the GitHub protection rules, so fill it in even though the form marks it optional.
+
+| crates.io field | Value |
+| --- | --- |
+| Publisher | GitHub |
+| Repository owner | `Kayuse88` |
+| Repository name | `Tanzanite` |
+| Workflow filename | `package.yml` |
+| Environment name | `crates-io` |
+
+Crate settings for the [model](https://crates.io/crates/tanzanite/settings), [Host](https://crates.io/crates/tanzanite-host/settings), [CLI](https://crates.io/crates/tanzanite-cli/settings), [Rust](https://crates.io/crates/tanzanite-rust/settings), [JavaScript](https://crates.io/crates/tanzanite-javascript/settings), [Python](https://crates.io/crates/tanzanite-python/settings), [pnpm](https://crates.io/crates/tanzanite-pnpm/settings), [Bun](https://crates.io/crates/tanzanite-bun/settings), [Yarn](https://crates.io/crates/tanzanite-yarn/settings) and [Turbo](https://crates.io/crates/tanzanite-turbo/settings) packages. New crates need a first manual publication before registration.
+
+### Release a version
+
+Update the workspace version, internal dependency versions and `Cargo.lock` together. Include any [rebuilt dashboard assets](dashboard/README.md#verify-and-update-the-embedded-ui). From the reviewed commit on `main`, push a stable `vMAJOR.MINOR.PATCH` tag matching every publishable crate. For example, for version `0.2.1`, run
+
+```sh
+git tag -a v0.2.1 -m "Tanzanite v0.2.1"
+git push origin refs/tags/v0.2.1
+```
+
+After all archives and checksums pass verification, Cargo publishes the crates in dependency order. The final job creates a GitHub Release with generated notes and all 14 files. If an upload fails, use **Re-run failed jobs** on the original run. The crates.io job skips versions with identical checksums and stops on a yanked version or a checksum mismatch. Keep the original tag in place.
 
 ## Development settings and tests
 

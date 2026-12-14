@@ -1,24 +1,58 @@
-name: Package and verify Tanzanite
+name: Package and release Tanzanite
 
 on:
   workflow_dispatch:
   push:
     tags:
-      - '**'
-  pull_request:
-    paths:
-      - '.github/workflows/package.yml'
-      - 'scripts/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'crates/**'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: read
 
+# Keep Cargo archive generation consistent when resuming a partial publication.
+env:
+  RUST_VERSION: '1.100.1'
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: package-${{ github.event_name }}-${{ github.ref }}
+
 jobs:
+  verify:
+    name: Verify workspace and crates.io packages
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - &rust
+        name: Install release toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+
+      - name: Check the tag against every publishable crate
+        if: github.event_name == 'push'
+        run: |
+          cargo metadata --format-version 1 --no-deps --locked |
+            jq -e --arg tag "$GITHUB_REF_NAME" '
+              [.packages[] | select(.publish != [])] |
+              length > 0 and all(.[]; "v" + .version == $tag)
+            ' || { echo "::error::The release tag must match every publishable crate version"; exit 1; }
+
+      - run: python3 -m unittest discover -s scripts
+      - run: cargo test --workspace --locked
+      - run: cargo publish --workspace --locked --registry crates-io --dry-run
+
   package:
     name: ${{ matrix.target }}
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -44,15 +78,15 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - *checkout
 
       - name: Install native Rust toolchain
         if: matrix.target != 'x86_64-unknown-linux-musl'
-        run: rustup default stable-${{ matrix.target }}
+        run: |
+          rustup toolchain install "$RUST_VERSION-$TARGET" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION-$TARGET"
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         if: matrix.target != 'x86_64-unknown-linux-musl'
         with:
           python-version: '3.13'
@@ -65,13 +99,12 @@ jobs:
           python scripts/test_package_cli.py
           python scripts/package_cli.py --target ${{ matrix.target }}
           cargo test --locked -p tanzanite-cli --test bundle_smoke -- --ignored
-        shell: bash
 
       - name: Build and test on native musl
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work \
-            -e TARGET -e CARGO_INCREMENTAL -e CARGO_PROFILE_DEV_DEBUG rust:alpine \
+            -e TARGET -e CARGO_INCREMENTAL -e CARGO_PROFILE_DEV_DEBUG "rust:$RUST_VERSION-alpine" \
             sh -ec '
               apk add --no-cache build-base python3
               python3 scripts/test_package_cli.py
@@ -79,7 +112,7 @@ jobs:
               TANZANITE_TEST_ARCHIVE="/work/dist/tanzanite-$TARGET.tar.gz" cargo test --locked -p tanzanite-cli --test bundle_smoke -- --ignored
             '
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tanzanite-${{ matrix.target }}
           path: |
@@ -87,3 +120,94 @@ jobs:
             dist/tanzanite-${{ matrix.target }}.tar.gz.sha256
           compression-level: 0
           if-no-files-found: error
+
+  bundles:
+    name: Verify release assets
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      files: ${{ steps.assets.outputs.files }}
+    steps:
+      - *checkout
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: tanzanite-*
+          merge-multiple: true
+          path: dist
+      - name: Require one archive and matching SHA-256 per DCP target
+        id: assets
+        working-directory: dist
+        run: |
+          export LC_ALL=C
+          jq -r '.targets | keys[] | "tanzanite-\(.).tar.gz" | ., . + ".sha256"' \
+            ../crates/tanzanite-host/dcp-packages.lock.json | diff -u - <(ls -1A)
+          sha256sum *.tar.gz | diff -u <(cat *.tar.gz.sha256) -
+          files=(*.tar.gz *.tar.gz.sha256)
+          echo "files=${files[*]}" >> "$GITHUB_OUTPUT"
+
+  crates:
+    name: Publish to crates.io
+    needs: bundles
+    if: &publish >-
+      github.repository == 'Kayuse88/Tanzanite' &&
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - *checkout
+      - *rust
+      - &verify_tag
+        name: Confirm the remote tag still points at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)
+          test "$commit" = "$GITHUB_SHA"
+      - name: Check for previously published crates on retries
+        id: pending
+        run: |
+          packages=$(python3 scripts/pending_crates.py)
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+      - name: Authenticate with crates.io
+        if: steps.pending.outputs.packages != ''
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - name: Publish remaining crates in dependency order
+        if: steps.pending.outputs.packages != ''
+        env:
+          PACKAGES: ${{ steps.pending.outputs.packages }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          # The read-only dry run already built the crates. Keep build scripts away from the token.
+          cargo publish --locked --no-verify --registry crates-io "${packages[@]/#/--package=}"
+
+  release:
+    name: Publish GitHub Release
+    needs: [bundles, crates]
+    if: *publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - *download
+      - *verify_tag
+      - name: Attach verified packages and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILES: ${{ needs.bundles.outputs.files }}
+        run: |
+          read -ra files <<< "${FILES:?Missing verified release files}"
+          for file in "${files[@]}"; do test -s "$file"; done
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "Tanzanite $GITHUB_REF_NAME" \
+            "${files[@]}"
