@@ -11,9 +11,15 @@ cargo install tanzanite-cli --locked
 tanzanite --version
 ```
 
-The Cargo installation requires Microsoft Developer Control Plane (DCP) **0.27.3** to run a Host. Put `dcp` on your `PATH` or set `TANZANITE_DCP_PATH` to its absolute path. To get the CLI and DCP together, use a [platform package](#run-a-packaged-release).
+From a checkout, run the HTTP example from the workspace root. The Host starts the service and opens the local dashboard in your default browser.
 
-Follow the [standalone Host walkthrough](crates/README.md#run-your-first-host) to start a new project. From a checkout, you can run the HTTP example with `tanzanite run --manifest-path examples/hello-http/Cargo.toml`.
+```sh
+cargo run -p hello-http
+```
+
+With the CLI installed, you can also use `tanzanite run --manifest-path examples/hello-http/Cargo.toml`. See the [standalone Host walkthrough](crates/README.md#run-your-first-host) for a new project.
+
+Each Host uses Microsoft Developer Control Plane (DCP) **0.27.3**. An explicit `TANZANITE_DCP_PATH` takes priority, followed by the copy in a [packaged CLI](#run-a-packaged-release), then `dcp` on `PATH`. If none is available, the Host downloads the official package from NuGet on the first run for a [supported platform](#build-a-release-package). It verifies the pinned SHA-256, version and commit before use and reuses the verified package offline. Set `TANZANITE_DCP_AUTO_INSTALL=0` to prevent downloads. A configured or installed DCP with the wrong version produces an error.
 
 For existing projects, follow the [0.1 migration steps](crates/README.md#upgrade-from-01). The CLI recognizes both `host/Cargo.toml` and `apphost/Cargo.toml`. Use `--manifest-path` to select a specific Host in a workspace with multiple candidates.
 
@@ -47,20 +53,24 @@ The response is `Hello from Tanzanite!`, and the server logs show `GET /`. Use `
 
 ## Local dashboard
 
-Each Host starts a [local dashboard](dashboard/README.md) on its own loopback port. Open the full **Dashboard** URL printed at startup to see live resources, their dependencies, console output and OpenTelemetry data. Keep that URL private. Its session token lets the browser inspect and stop the Host. The dashboard shuts down with the Host.
+The Host serves a [local dashboard](dashboard/README.md) on a dynamically assigned loopback port. Local service runs open a browser automatically. CI, SSH, Linux sessions without a display and runs containing only startup tasks skip the browser by default. The full **Dashboard** URL printed at startup includes a token for inspecting and stopping the Host. Keep it private. The dashboard shuts down with the Host.
 
-Use `--open` to launch the default browser or `--no-dashboard` to skip the dashboard and its telemetry receiver. The two flags are mutually exclusive.
+| Command | Behavior |
+| --- | --- |
+| `tanzanite run` | Start the Host with the defaults above |
+| `tanzanite run --no-open` | Keep the dashboard available without opening a browser |
+| `tanzanite run --open` | Enable the dashboard and force the browser to open |
+| `tanzanite run --no-dashboard` | Disable the dashboard and its OTLP receiver |
 
-```sh
-tanzanite run --open --manifest-path examples/hello-http/Cargo.toml
-tanzanite run --no-dashboard --manifest-path examples/hello-http/Cargo.toml
-```
+The Rust `tanzanite-host` package includes the compiled SvelteKit UI and the HTTP server. Running them requires no Node.js installation or separate dashboard package. Update the Host dependency in existing projects to get the automatic startup behavior.
 
-The Rust `tanzanite-host` package includes the compiled SvelteKit UI and the HTTP server. Running them requires no Node.js installation or separate dashboard package. Existing projects need a version of `tanzanite-host` that includes the dashboard.
+### Direct launches and process environment
 
-When debugging the Host binary directly, use its project directory as the working directory and provide DCP through `TANZANITE_DCP_PATH` or `PATH`. The dashboard starts from `host.run().await`. Set `TANZANITE_DASHBOARD_OPEN=1` in the IDE run configuration to open a browser automatically.
+Running `host.run().await` directly uses the same dashboard and DCP defaults. Cargo supplies the package directory for `cargo run -p <package>`. When launching a binary directly in a debugger, use the Host project directory as the working directory or set `TANZANITE_HOST_DIR`. The Host discovers its Cargo workspace so the CLI can find the session for `ps` and `logs`.
 
-For local processes, the Host supplies the OpenTelemetry service name and OTLP/HTTP exporter defaults. Existing exporter settings take precedence. To see structured logs, distributed traces and metrics, enable instrumentation and exporters in each service. See [OpenTelemetry configuration and limits](dashboard/README.md#send-opentelemetry).
+The Host supplies local processes with `TANZANITE_RUN_ID`, `TANZANITE_RESOURCE_NAME`, `TANZANITE_HOST_DIR`, its compatibility alias `TANZANITE_APPHOST_DIR`, `TANZANITE_WORKSPACE` and the selected `TANZANITE_DCP_PATH`. With the dashboard enabled, processes also get the token-free `TANZANITE_DASHBOARD_URL`, `OTEL_SERVICE_NAME` and OTLP/HTTP exporter defaults. Explicit resource settings, listening-port variables and existing exporter settings take precedence. Containers use their own filesystem and network, so these defaults apply only to local processes.
+
+To see structured logs, distributed traces and metrics, enable instrumentation and exporters in each service. See [OpenTelemetry configuration and limits](dashboard/README.md#send-opentelemetry).
 
 ## Define a Host
 
@@ -205,7 +215,7 @@ To build a release package on an Apple Silicon machine, run the command below fr
 python3 scripts/package_cli.py --target aarch64-apple-darwin
 ```
 
-The packaging script downloads version 17.0.0 of the Microsoft NuGet package for the target, as pinned in the lockfile. It verifies the package's SHA-256 checksum and checks the DCP version and commit listed in the SBOM. It embeds the platform-specific DCP binaries, helper executables, licenses, and notices in the CLI. The script produces `dist/tanzanite-<target>.tar.gz` and its corresponding `.sha256` file. The archive also includes the notices under `licenses/dcp/`. [DCP package lockfile](scripts/dcp-packages.lock.json)
+The packaging script downloads version 17.0.0 of the Microsoft NuGet package for the target, as pinned in the lockfile. It verifies the package's SHA-256 checksum and checks the DCP version and commit listed in the SBOM. It embeds the platform-specific DCP binaries, helper executables, licenses, and notices in the CLI. The script produces `dist/tanzanite-<target>.tar.gz` and its corresponding `.sha256` file. The archive also includes the notices under `licenses/dcp/`. [DCP package lockfile](crates/tanzanite-host/dcp-packages.lock.json)
 
 | Platform | Release targets |
 | --- | --- |
@@ -222,12 +232,13 @@ Packaged releases work with the default settings. You can use the following sett
 
 | Setting | Purpose |
 | --- | --- |
-| `TANZANITE_DCP_PATH` | Overrides DCP selection with an explicit path. A development CLI built with plain `cargo build` uses this value or finds `dcp` on `PATH`. |
-| `TANZANITE_CACHE_DIR` | Overrides the user-specific cache directory where the bundled DCP is extracted. Defaults to `~/Library/Caches/tanzanite` on macOS, `$XDG_CACHE_HOME/tanzanite` or `~/.cache/tanzanite` on Linux, and `%LOCALAPPDATA%\tanzanite` on Windows. |
+| `TANZANITE_DCP_PATH` | Overrides DCP selection with an explicit executable path. |
+| `TANZANITE_DCP_AUTO_INSTALL` | Set to `0` to prevent downloading DCP on a cache miss. Defaults to `1`. |
+| `TANZANITE_CACHE_DIR` | Overrides the user-specific cache directory for the bundled DCP and the Host’s verified NuGet package. Defaults to `~/Library/Caches/tanzanite` on macOS, `$XDG_CACHE_HOME/tanzanite` or `~/.cache/tanzanite` on Linux, and `%LOCALAPPDATA%\tanzanite` on Windows. |
 | `TANZANITE_RUNTIME_DIR` | Sets the user-specific absolute path for session registration files for running Hosts. |
 | `TANZANITE_RESOURCE_TIMEOUT_SECS` | Sets the resource startup timeout. Defaults to 120 seconds. |
 | `TANZANITE_DASHBOARD` | Set to `0` to disable the dashboard and its OTLP receiver. Defaults to `1`. |
-| `TANZANITE_DASHBOARD_OPEN` | Set to `1` to open the browser when the dashboard starts. Defaults to `0`. Explicit CLI flags override these environment settings. |
+| `TANZANITE_DASHBOARD_OPEN` | Set to `0` to suppress the browser or `1` to force it open. Unset uses [local dashboard defaults](#local-dashboard). CLI flags override environment settings. |
 
 ```sh
 cargo test --workspace --locked
@@ -253,12 +264,12 @@ TANZANITE_TEST_CLI="$PWD/target/tanzanite-bin/tanzanite" TANZANITE_TEST_ENGINE=d
   cargo test --locked -p tanzanite-cli --test redis_e2e -- --ignored
 ```
 
-Use a DCP 0.27.3 binary to test the DCP adapter, one-off task ordering and failure handling, and the embedded dashboard's lifecycle.
+Run the local DCP integration tests for process cleanup, startup tasks, environment injection and dashboard lifecycle.
 
 ```sh
-TANZANITE_DCP_PATH=/absolute/path/to/dcp cargo test --locked -p tanzanite-host --lib dcp::pinned_dcp -- --ignored
-TANZANITE_DCP_PATH=/absolute/path/to/dcp cargo test --locked -p tanzanite-host --test startup_tasks -- --ignored
-TANZANITE_DCP_PATH=/absolute/path/to/dcp cargo test --locked -p tanzanite-cli --test dashboard -- --ignored
+cargo test --locked -p tanzanite-host --lib dcp::pinned_dcp -- --ignored
+cargo test --locked -p tanzanite-host --test startup_tasks --test environment -- --ignored
+cargo test --locked -p tanzanite-cli --test dashboard -- --ignored
 ```
 
 ### Debug a CLI integration test

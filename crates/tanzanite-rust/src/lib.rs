@@ -70,7 +70,7 @@ impl RustAppExt for ResourceBuilder {
         let directory = app.manifest.parent().map(|path| path.to_owned());
         let mut resource = self.add_process_with(name, app.manifest.clone(), async move {
             tanzanite::cargo::build_binary(
-                &app.manifest,
+                &tanzanite::host_path(&app.manifest)?,
                 app.package.as_deref(),
                 app.bin.as_deref(),
             )

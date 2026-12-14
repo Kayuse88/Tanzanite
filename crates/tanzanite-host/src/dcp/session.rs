@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -10,10 +9,7 @@ use serde_json::Value;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout, Instant};
 
-use super::{DcpClient, Kind};
-
-/// Microsoft DCP shipped in Aspire.Hosting.Orchestration.* 17.0.0.
-const REQUIRED_DCP_VERSION: &str = "0.27.3";
+use super::{bootstrap, DcpClient, Kind};
 
 #[derive(Debug)]
 pub struct DcpStartCancelled;
@@ -27,27 +23,32 @@ impl std::error::Error for DcpStartCancelled {}
 
 pub struct DcpSession {
     child: Child,
+    // Keep the private executable and its helper alive through shutdown.
+    _program: bootstrap::Program,
     client: DcpClient,
     diagnostic_log: PathBuf,
     stopped: bool,
 }
 
-fn dcp_path() -> OsString {
-    std::env::var_os("TANZANITE_DCP_PATH").unwrap_or_else(|| "dcp".into())
+fn dcp_command(path: &Path) -> Command {
+    let mut command = Command::new(path);
+    // A nested Host can reuse this executable, but its stdin is not the CLI's
+    // private lifetime pipe.
+    command
+        .env("TANZANITE_DCP_PATH", path)
+        .env_remove("TANZANITE_CLI_PARENT")
+        .kill_on_drop(true);
+    command
 }
 
-async fn probe(path: &OsString, command: &str) -> Result<Value> {
+async fn probe(path: &Path, command: &str) -> Result<Value> {
     let result = timeout(
         Duration::from_secs(20),
-        Command::new(path).arg(command).kill_on_drop(true).output(),
+        dcp_command(path).arg(command).output(),
     )
     .await
     .with_context(|| format!("DCP {command} timed out"))?
-    .with_context(|| {
-        format!(
-            "run {path:?} {command}; install DCP {REQUIRED_DCP_VERSION} or set TANZANITE_DCP_PATH"
-        )
-    })?;
+    .with_context(|| format!("run {path:?} {command}; check TANZANITE_DCP_PATH"))?;
     ensure!(
         result.status.success(),
         "DCP {command} failed ({}): {}",
@@ -66,24 +67,30 @@ impl DcpSession {
         cancel: impl Future<Output = ()>,
     ) -> Result<Self> {
         tokio::pin!(cancel);
-        let path = dcp_path();
+        let program = tokio::select! {
+            biased;
+            () = &mut cancel => return Err(DcpStartCancelled.into()),
+            result = bootstrap::resolve() => result?,
+        };
+        let path = &program.path;
         let version = tokio::select! {
             biased;
             () = &mut cancel => return Err(DcpStartCancelled.into()),
-            result = probe(&path, "version") => result?,
+            result = probe(path, "version") => result?,
         };
         let found = version["version"]
             .as_str()
             .context("dcp version did not report a version")?;
+        let required = bootstrap::version();
         ensure!(
-            found == REQUIRED_DCP_VERSION,
-            "expected DCP {REQUIRED_DCP_VERSION}, found {found} at {path:?}"
+            found == required,
+            "expected DCP {required}, found {found} at {path:?}"
         );
         if needs_containers {
             let info = tokio::select! {
                 biased;
                 () = &mut cancel => return Err(DcpStartCancelled.into()),
-                result = probe(&path,"info") => result?,
+                result = probe(path,"info") => result?,
             };
             ensure!(
                 info.pointer("/containers/installed")
@@ -112,7 +119,7 @@ impl DcpSession {
             .write(true)
             .open(&diagnostic_log)
             .with_context(|| format!("create {}", diagnostic_log.display()))?;
-        let mut cmd = Command::new(&path);
+        let mut cmd = dcp_command(path);
         cmd.arg("start-apiserver")
             .arg("--monitor")
             .arg(std::process::id().to_string())
@@ -124,8 +131,7 @@ impl DcpSession {
             .env_remove("DCP_LOG_SOCKET")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
-            .stderr(log)
-            .kill_on_drop(true);
+            .stderr(log);
         #[cfg(unix)]
         cmd.process_group(0);
         #[cfg(windows)]
@@ -154,6 +160,7 @@ impl DcpSession {
         };
         Ok(Self {
             child,
+            _program: program,
             client,
             diagnostic_log,
             stopped: false,

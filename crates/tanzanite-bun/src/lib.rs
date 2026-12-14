@@ -65,7 +65,7 @@ impl BunWorkspace {
             !self.root.as_os_str().is_empty(),
             "empty Bun package directory for '{name}'"
         );
-        let root = std::path::absolute(&self.root).with_context(|| {
+        let root = tanzanite::host_path(&self.root).with_context(|| {
             format!(
                 "resolve Bun package directory for '{name}': {}",
                 self.root.display()

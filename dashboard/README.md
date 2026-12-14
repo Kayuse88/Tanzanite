@@ -3,10 +3,10 @@
 Each Host serves its own SvelteKit dashboard on a dynamically assigned loopback port. Run a Host with the [Tanzanite CLI](../README.md#run-a-packaged-release) and open the **Dashboard** URL printed in the terminal. From the repository root, this example opens the browser automatically.
 
 ```sh
-tanzanite run --open --manifest-path examples/hello-http/Cargo.toml
+cargo run -p hello-http
 ```
 
-Use `tanzanite run --no-dashboard` to skip the dashboard and its OpenTelemetry receiver. The dashboard is embedded in `tanzanite-host`. Running it requires no Node.js installation.
+Local service runs open the browser by default. Use `tanzanite run --no-open` or `TANZANITE_DASHBOARD_OPEN=0` to suppress the browser. Use `tanzanite run --no-dashboard` to skip the dashboard and its OpenTelemetry receiver. The dashboard is embedded in `tanzanite-host`. Running it requires no Node.js installation.
 
 Treat the printed URL as a credential. Its fragment contains a separate dashboard token that lets the browser read the session and stop the Host. The page removes the fragment and saves the token in tab-scoped session storage for reloads. To open a fresh tab, use the full URL from the terminal. Each new run gets its own URL.
 

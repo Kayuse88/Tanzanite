@@ -29,10 +29,10 @@ pub(crate) async fn run(app: Host) -> Result<()> {
         Ok(id) => Uuid::parse_str(&id).context("invalid TANZANITE_RUN_ID")?,
         Err(_) => Uuid::new_v4(),
     };
-    let current = env::current_dir()?;
-    let workspace = env::var_os("TANZANITE_WORKSPACE")
-        .map_or_else(|| current.clone(), PathBuf::from)
-        .canonicalize()?;
+    let current = tanzanite::host_path(".")?
+        .canonicalize()
+        .context("resolve Host directory")?;
+    let workspace = crate::environment::workspace(&current).await?;
     let deadline = env::var("TANZANITE_RESOURCE_TIMEOUT_SECS")
         .ok()
         .map(|s| s.parse::<u64>())
@@ -49,7 +49,7 @@ pub(crate) async fn run(app: Host) -> Result<()> {
         result = prepare(app, &current) => result?,
     };
 
-    let dashboard = Dashboard::bind(&mut model).await?;
+    let dashboard = Dashboard::bind(&model).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let descriptor = SessionDescriptor {
         run_id: run_id.to_string(),
@@ -58,6 +58,14 @@ pub(crate) async fn run(app: Host) -> Result<()> {
         token: Uuid::new_v4().to_string(),
         pid: std::process::id(),
     };
+    crate::environment::configure_processes(
+        &mut model,
+        &descriptor.run_id,
+        &current,
+        &descriptor.workspace,
+        dashboard.as_ref().map(Dashboard::origin),
+        |key| env::var_os(key).is_some(),
+    );
     let mut directory_builder = tempfile::Builder::new();
     directory_builder.prefix("tanzanite-");
     #[cfg(unix)]
@@ -395,7 +403,7 @@ async fn print_task_output(client: &DcpClient, name: &str, source: &str) -> Resu
     Ok(())
 }
 
-fn resolve_program(program: &Path, cwd: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_program(program: &Path, cwd: &Path) -> Result<PathBuf> {
     let explicit = program.components().count() != 1 || program.is_absolute();
     let dirs = if explicit {
         vec![cwd.to_owned()]

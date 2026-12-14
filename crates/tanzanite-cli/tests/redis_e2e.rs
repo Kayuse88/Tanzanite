@@ -21,6 +21,7 @@ fn command(program: &Path, runtime: &Path) -> Command {
     cmd.current_dir(support::workspace_root())
         .env("CARGO_TARGET_DIR", support::cargo_target_dir())
         .env("CARGO_NET_OFFLINE", "true")
+        .env("TANZANITE_DASHBOARD_OPEN", "0")
         .env("TANZANITE_RUNTIME_DIR", runtime);
     cmd
 }

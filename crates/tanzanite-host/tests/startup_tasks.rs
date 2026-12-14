@@ -37,6 +37,18 @@ async fn runs_tasks_in_order_and_stops_after_failure() -> Result<()> {
         return Ok(());
     }
 
+    // This test runs the Host directly. Isolate its browser preference from
+    // the test runner's environment, including the mixed service/task case.
+    if std::env::var("TANZANITE_DASHBOARD_OPEN").as_deref() != Ok("0") {
+        let status = tokio::process::Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", TEST])
+            .env("TANZANITE_DASHBOARD_OPEN", "0")
+            .status()
+            .await?;
+        ensure!(status.success(), "startup task test exited with {status}");
+        return Ok(());
+    }
+
     let dir = tempfile::tempdir()?;
     let trace = dir.path().join("steps");
     let limit = Duration::from_secs(60);

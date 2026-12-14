@@ -1,4 +1,5 @@
 //! Local Microsoft Developer Control Plane adapter.
+mod bootstrap;
 mod client;
 #[cfg(test)]
 mod pinned_dcp;

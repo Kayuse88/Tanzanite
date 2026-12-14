@@ -5,6 +5,7 @@ mod tests;
 mod ui;
 
 use std::env;
+use std::ffi::OsString;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -19,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tanzanite::{AppModel, EndpointTarget, ResourceKindSpec, SessionDescriptor};
+use tanzanite::{AppModel, ResourceLifecycle, SessionDescriptor};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use uuid::Uuid;
@@ -33,21 +34,27 @@ pub(super) struct Dashboard {
 }
 
 impl Dashboard {
-    pub(super) async fn bind(model: &mut AppModel) -> Result<Option<Self>> {
+    pub(super) async fn bind(model: &AppModel) -> Result<Option<Self>> {
         if !flag("TANZANITE_DASHBOARD", true)? {
             return Ok(None);
         }
-        let open = flag("TANZANITE_DASHBOARD_OPEN", false)?;
+        let open = flag(
+            "TANZANITE_DASHBOARD_OPEN",
+            open_by_default(model, |key| env::var_os(key)),
+        )?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .context("bind local dashboard")?;
         let origin = format!("http://{}", listener.local_addr()?);
-        configure_exporters(model, &origin, |key| env::var_os(key).is_some());
         Ok(Some(Self {
             listener,
             origin,
             open,
         }))
+    }
+
+    pub(super) fn origin(&self) -> &str {
+        &self.origin
     }
 
     pub(super) async fn serve(self, api: Api, descriptor: &SessionDescriptor) -> Result<()> {
@@ -98,42 +105,21 @@ fn flag(key: &str, default: bool) -> Result<bool> {
     }
 }
 
-fn configure_exporters(model: &mut AppModel, origin: &str, inherited: impl Fn(&str) -> bool) {
-    const SERVICE: &str = "OTEL_SERVICE_NAME";
-    const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
-    const PROTOCOL: &str = "OTEL_EXPORTER_OTLP_PROTOCOL";
-    for resource in &mut model.resources {
-        // A container's loopback address would point back inside that container.
-        if !matches!(resource.kind, ResourceKindSpec::Process { .. }) {
-            continue;
-        }
-        let defined = |key: &str| {
-            let matches_key = |name: &str| {
-                if cfg!(windows) {
-                    name.eq_ignore_ascii_case(key)
-                } else {
-                    name == key
-                }
-            };
-            inherited(key)
-                || resource.env.keys().any(|k| matches_key(k))
-                || resource.endpoints.iter().any(|endpoint| {
-                    matches!(&endpoint.target, EndpointTarget::Dynamic { port_env } if matches_key(port_env))
-                })
-        };
-        let service = !defined(SERVICE);
-        // Preserve the endpoint/protocol pair for custom collectors, including gRPC.
-        let automatic = !defined(ENDPOINT) && !defined(PROTOCOL);
-        if service {
-            resource
-                .env
-                .insert(SERVICE.into(), resource.name.clone().into());
-        }
-        if automatic {
-            resource.env.insert(ENDPOINT.into(), origin.into());
-            resource.env.insert(PROTOCOL.into(), "http/protobuf".into());
-        }
-    }
+// IDE launches may have no terminal, even on a local desktop.
+fn open_by_default(model: &AppModel, get: impl Fn(&str) -> Option<OsString>) -> bool {
+    let ci = get("CI").is_some_and(|value| {
+        !value.is_empty() && value != "0" && !value.to_string_lossy().eq_ignore_ascii_case("false")
+    });
+    let present = |key| get(key).is_some_and(|value| !value.is_empty());
+    let ssh = ["SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"]
+        .into_iter()
+        .any(present);
+    let desktop = !cfg!(target_os = "linux") || present("DISPLAY") || present("WAYLAND_DISPLAY");
+    let has_service = model
+        .resources
+        .iter()
+        .any(|resource| resource.lifecycle == ResourceLifecycle::Service);
+    has_service && desktop && !ci && !ssh
 }
 
 async fn open_browser(url: String) {

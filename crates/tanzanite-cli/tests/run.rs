@@ -57,10 +57,12 @@ fn assert_exit(output: Output, code: i32) {
 #[test]
 fn rejects_conflicting_dashboard_flags() {
     let dir = tempfile::tempdir().unwrap();
-    let output = run(dir.path(), &["--open", "--no-dashboard"]);
-    let message = String::from_utf8_lossy(&output.stderr);
-    assert!(message.contains("--open") && message.contains("--no-dashboard"));
-    assert_exit(output, 2);
+    for flag in ["--no-dashboard", "--no-open"] {
+        let output = run(dir.path(), &["--open", flag]);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("--open") && message.contains(flag));
+        assert_exit(output, 2);
+    }
 }
 
 #[test]
@@ -84,7 +86,10 @@ fn main() {
         (vec![], "0", "0", "0 0"),
         (vec!["--manifest-path", "Cargo.toml"], "1", "0", "1 0"),
         (vec!["--open"], "0", "0", "1 1"),
+        (vec!["--no-open"], "1", "1", "1 0"),
+        (vec!["--no-open"], "0", "1", "0 0"),
         (vec!["--no-dashboard"], "1", "1", "0 0"),
+        (vec!["--no-open", "--no-dashboard"], "1", "1", "0 0"),
     ] {
         let output = run_command(dir.path(), &args)
             .env("TANZANITE_DASHBOARD", dashboard)

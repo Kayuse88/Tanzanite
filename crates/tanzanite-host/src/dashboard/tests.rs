@@ -1,6 +1,5 @@
 use axum::body::{to_bytes, Body};
 use axum::http::{Method, Request};
-use tanzanite::EnvValue;
 use tower::ServiceExt;
 
 use super::*;
@@ -9,50 +8,41 @@ use crate::Host;
 const ORIGIN: &str = "http://127.0.0.1:12345";
 
 #[test]
-fn process_defaults_preserve_configured_exporters_and_port_variables() {
-    let mut app = Host::new();
-    app.add_process("web", "web");
-    app.add_process("worker", "worker")
-        .env("OTEL_SERVICE_NAME", "jobs")
-        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4317");
-    app.add_process("backend", "api")
-        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc");
-    app.add_process("port", "test")
-        .listen_tcp("http", "OTEL_SERVICE_NAME");
-    app.add_container("cache", "redis");
-    let mut model = app.model().clone();
-    configure_exporters(&mut model, ORIGIN, |_| false);
-    fn literal(value: &EnvValue) -> &str {
-        match value {
-            EnvValue::Literal(v) => v,
-            _ => panic!("expected literal"),
-        }
-    }
-    let web = &model.resources[0].env;
-    assert_eq!(literal(&web["OTEL_SERVICE_NAME"]), "web");
-    assert_eq!(literal(&web["OTEL_EXPORTER_OTLP_ENDPOINT"]), ORIGIN);
-    assert_eq!(
-        literal(&web["OTEL_EXPORTER_OTLP_PROTOCOL"]),
-        "http/protobuf"
-    );
-    let worker = &model.resources[1].env;
-    assert_eq!(literal(&worker["OTEL_SERVICE_NAME"]), "jobs");
-    assert_eq!(
-        literal(&worker["OTEL_EXPORTER_OTLP_ENDPOINT"]),
-        "http://collector:4317"
-    );
-    assert!(!worker.contains_key("OTEL_EXPORTER_OTLP_PROTOCOL"));
-    assert!(!model.resources[2]
-        .env
-        .contains_key("OTEL_EXPORTER_OTLP_ENDPOINT"));
-    assert!(!model.resources[3].env.contains_key("OTEL_SERVICE_NAME"));
-    assert!(model.resources[4].env.is_empty());
+fn only_local_desktop_services_open_a_browser_by_default() {
+    let mut host = Host::new();
+    host.add_process("build", "build").run_to_completion();
+    let desktop = |key: &str| (key == "DISPLAY").then(|| OsString::from(":0"));
+    assert!(!open_by_default(host.model(), desktop));
 
-    let mut inherited = app.model().clone();
-    configure_exporters(&mut inherited, ORIGIN, |key| {
-        key != "OTEL_EXPORTER_OTLP_PROTOCOL"
-    });
-    assert!(inherited.resources[0].env.is_empty());
+    host.add_process("web", "web");
+    let model = host.model();
+    assert!(open_by_default(model, desktop));
+    assert!(open_by_default(model, |key| {
+        (key == "WAYLAND_DISPLAY").then(|| "wayland-0".into())
+    }));
+    assert_eq!(open_by_default(model, |_| None), !cfg!(target_os = "linux"));
+    assert_eq!(
+        open_by_default(model, |_| Some(OsString::new())),
+        !cfg!(target_os = "linux")
+    );
+    for remote in ["CI", "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"] {
+        assert!(!open_by_default(model, |key| {
+            if key == remote {
+                Some("1".into())
+            } else {
+                desktop(key)
+            }
+        }));
+    }
+    for value in ["0", "false", "FALSE"] {
+        assert!(open_by_default(model, |key| {
+            if key == "CI" {
+                Some(value.into())
+            } else {
+                desktop(key)
+            }
+        }));
+    }
 }
 
 #[tokio::test]

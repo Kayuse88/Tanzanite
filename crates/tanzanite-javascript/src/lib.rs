@@ -98,7 +98,7 @@ fn project_directory(name: &str, path: &Path) -> Result<PathBuf> {
         !path.as_os_str().is_empty(),
         "empty project directory for '{name}'"
     );
-    let directory = std::path::absolute(path)
+    let directory = tanzanite::host_path(path)
         .with_context(|| format!("resolve project directory for '{name}': {}", path.display()))?;
     let metadata = fs::metadata(&directory).with_context(|| {
         format!(

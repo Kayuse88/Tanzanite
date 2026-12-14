@@ -67,7 +67,7 @@ impl PythonProject {
             !self.directory.as_os_str().is_empty(),
             "empty project directory for '{name}'"
         );
-        let directory = std::path::absolute(&self.directory).with_context(|| {
+        let directory = tanzanite::host_path(&self.directory).with_context(|| {
             format!(
                 "resolve Python project directory for '{name}': {}",
                 self.directory.display()

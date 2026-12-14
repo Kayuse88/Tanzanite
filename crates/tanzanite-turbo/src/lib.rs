@@ -80,7 +80,7 @@ impl TurboWorkspace {
             !self.root.as_os_str().is_empty(),
             "empty Turbo workspace path for '{name}'"
         );
-        let root = std::path::absolute(self.root)
+        let root = tanzanite::host_path(self.root)
             .with_context(|| format!("resolve Turbo workspace for '{name}'"))?;
         ensure!(
             ["turbo.json", "turbo.jsonc"]

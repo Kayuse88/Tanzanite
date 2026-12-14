@@ -22,7 +22,7 @@ members = [
 default-members = ["crates/tanzanite-cli"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Kayuse88/Tanzanite"
@@ -31,5 +31,5 @@ keywords = ["tanzanite", "host", "orchestration", "dcp"]
 categories = ["development-tools"]
 
 [workspace.dependencies]
-tanzanite = { version = "0.2.0", path = "crates/tanzanite" }
-tanzanite-host = { version = "0.2.0", path = "crates/tanzanite-host" }
+tanzanite = { version = "0.2.1", path = "crates/tanzanite" }
+tanzanite-host = { version = "0.2.1", path = "crates/tanzanite-host" }

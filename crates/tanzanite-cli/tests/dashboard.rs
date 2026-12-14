@@ -80,9 +80,11 @@ async fn run_example(enabled: bool) -> Result<()> {
         .env("TANZANITE_RUNTIME_DIR", &runtime)
         .env_remove("TANZANITE_DASHBOARD")
         .env_remove("TANZANITE_DASHBOARD_OPEN");
-    if !enabled {
-        cmd.arg("--no-dashboard");
-    }
+    cmd.arg(if enabled {
+        "--no-open"
+    } else {
+        "--no-dashboard"
+    });
     let mut child = cmd.stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut dashboard = None;

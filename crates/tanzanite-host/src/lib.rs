@@ -13,6 +13,7 @@
 mod control;
 mod dashboard;
 mod dcp;
+mod environment;
 mod observe;
 mod runtime;
 

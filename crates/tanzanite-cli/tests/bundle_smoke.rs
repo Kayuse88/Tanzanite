@@ -125,6 +125,7 @@ impl Fixture {
         command
             .current_dir(&self.project)
             .env("TANZANITE_RUNTIME_DIR", &self.runtime)
+            .env("TANZANITE_DASHBOARD_OPEN", "0")
             .env("TANZANITE_CACHE_DIR", &self.cache)
             .env_remove("TANZANITE_DCP_PATH")
             .env_remove("TANZANITE_DCP_BUNDLE")

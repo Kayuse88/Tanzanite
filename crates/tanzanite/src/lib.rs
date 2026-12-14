@@ -18,13 +18,15 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 mod builder;
+#[doc(hidden)]
+pub mod cache;
 #[cfg(feature = "cargo")]
 pub mod cargo;
 mod session;
 pub use builder::{
     service_name, Container, Process, ProcessPreparation, Resource, ResourceBuilder,
 };
-pub use session::{runtime_dir, sessions_dir};
+pub use session::{host_path, runtime_dir, sessions_dir};
 
 #[derive(Clone, Debug, Default)]
 pub struct AppModel {

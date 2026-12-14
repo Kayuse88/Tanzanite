@@ -85,7 +85,7 @@ impl YarnWorkspace {
             !self.root.as_os_str().is_empty(),
             "empty Yarn project directory for '{name}'"
         );
-        let root = std::path::absolute(self.root)
+        let root = tanzanite::host_path(self.root)
             .with_context(|| format!("resolve Yarn project directory for '{name}'"))?;
         ensure!(
             root.join("package.json").is_file(),

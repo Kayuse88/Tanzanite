@@ -1,4 +1,27 @@
-use std::{env, fs, io, path::PathBuf};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+
+/// Resolve an integration's project path from the Host package directory.
+/// The CLI supplies that directory. Cargo also exposes it for direct `cargo run`
+/// launches from elsewhere in a workspace. A standalone binary uses its cwd.
+pub fn host_path(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+    let path = path.as_ref();
+    if path.is_absolute() {
+        return Ok(path.to_owned());
+    }
+    let base = [
+        "TANZANITE_HOST_DIR",
+        "TANZANITE_APPHOST_DIR",
+        "CARGO_MANIFEST_DIR",
+    ]
+    .into_iter()
+    .find_map(|key| env::var_os(key).filter(|v| !v.is_empty()))
+    .map(PathBuf::from)
+    .unwrap_or_default();
+    std::path::absolute(base.join(path))
+}
 
 /// The per-user root for discovering local Host sessions.
 pub fn runtime_dir() -> io::Result<PathBuf> {

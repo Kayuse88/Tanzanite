@@ -131,6 +131,7 @@ async fn pnpm_and_turbo_reuse_one_workspace_install() -> Result<()> {
             .current_dir(cwd)
             .env("CARGO_TARGET_DIR", support::cargo_target_dir())
             .env("TANZANITE_RUNTIME_DIR", base.join("sessions"))
+            .env("TANZANITE_DASHBOARD_OPEN", "0")
             .env("TANZANITE_CACHE_DIR", base.join("cache"))
             .env("PNPM_CONFIG_STORE_DIR", base.join("store"))
             .env("PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN", "install")

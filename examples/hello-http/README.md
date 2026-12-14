@@ -1,8 +1,14 @@
 # Hello HTTP
 
-The Host registers a separate Rust HTTP server package with `add_rust_app("web", "web/Cargo.toml")`. DCP assigns a listening port, passes it to the server as `PORT`, and exposes the address clients can connect to as the `http` endpoint. This example requires Rust and a Tanzanite CLI release and runs without Docker.
+The Host registers a separate Rust HTTP server package with `add_rust_app("web", "web/Cargo.toml")`. DCP assigns a listening port, passes it to the server as `PORT`, and exposes the address clients can connect to as the `http` endpoint. This example requires Rust and runs without Docker. From the repository root, run the Host directly.
 
-From the repository root, change to the example directory and run the Host. If you extracted the release to `target/tanzanite-bin/` in the repository, replace `tanzanite` in the command below with `../../target/tanzanite-bin/tanzanite`. [Set up the Tanzanite CLI](../../README.md#run-a-packaged-release)
+```sh
+cargo run -p hello-http
+```
+
+The Host prepares DCP on first use and opens the dashboard. Click the `web` endpoint to see `Hello from Tanzanite!`, then check **Console logs** for `GET /`. Set `TANZANITE_DASHBOARD_OPEN=0` to keep the dashboard accessible without opening a browser.
+
+To use an installed CLI instead, run the Host from the example directory. If you extracted the release to `target/tanzanite-bin/` in the repository, replace `tanzanite` in the command below with `../../target/tanzanite-bin/tanzanite`. [Set up the Tanzanite CLI](../../README.md#run-a-packaged-release)
 
 ```sh
 cd examples/hello-http

@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK = ROOT / "scripts" / "dcp-packages.lock.json"
+LOCK = ROOT / "crates" / "tanzanite-host" / "dcp-packages.lock.json"
 # Both Windows toolchains run the same official, architecture-specific DCP.
 WINDOWS_TARGETS = {
     "aarch64-pc-windows-gnullvm": "aarch64-pc-windows-msvc",

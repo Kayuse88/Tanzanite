@@ -55,9 +55,12 @@ struct RunOptions {
     /// Host binary target (defaults to the package's default-run)
     #[arg(long)]
     bin: Option<String>,
-    /// Open the local dashboard in the default browser
-    #[arg(long, conflicts_with = "no_dashboard")]
+    /// Force the local dashboard to open in the default browser
+    #[arg(long, conflicts_with_all = ["no_dashboard", "no_open"])]
     open: bool,
+    /// Skip opening the browser without changing dashboard availability
+    #[arg(long)]
+    no_open: bool,
     /// Run without the local dashboard
     #[arg(long)]
     no_dashboard: bool,
@@ -139,6 +142,8 @@ async fn run(manifest: Option<&Path>, options: RunOptions) -> Result<i32> {
         command
             .env("TANZANITE_DASHBOARD", "0")
             .env("TANZANITE_DASHBOARD_OPEN", "0");
+    } else if options.no_open {
+        command.env("TANZANITE_DASHBOARD_OPEN", "0");
     }
     match bundle::dcp_path()? {
         Some(path) => {
