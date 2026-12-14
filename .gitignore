@@ -1,8 +1,59 @@
-/target/
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+__MACOSX/
+.Spotlight-V100/
+.Trashes/
+.fseventsd/
+.TemporaryItems/
+
+# Windows
+Thumbs.db
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+
+# Linux
+.directory
+.Trash/
+.Trash-*/
+.fuse_hidden*
+.nfs*
+
+# JetBrains IDEs (RustRover, IntelliJ IDEA, etc.)
+.idea/
+.fleet/
+*.iml
+*.ipr
+*.iws
+
+# VS Code and Visual Studio
+.vscode/
+.vscode-test/
+.history/
+.vs/
+
+# Editor swap and backup files
+*.swp
+*.swo
+*~
+
+# Rust and Cargo (keep Cargo.lock under version control)
+target/
+/debug/
+*.rs.bk
+*.pdb
+mutants.out*/
+rustc-ice-*.txt
+*.profraw
+*.profdata
+
+# Distribution, Python and Node.js
 /dist/
 __pycache__/
 .venv/
 node_modules/
 .turbo/
-
-.vscode/**
