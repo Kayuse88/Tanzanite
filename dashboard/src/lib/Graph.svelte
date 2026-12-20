@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from './ResourceIcon.svelte';
-  import { health } from './model';
+  import { healthColors, stateClass } from './model';
   import type { Resource } from './types';
 
   let { resources, inspect }: { resources: Resource[]; inspect: (resource: Resource) => void } = $props();
@@ -181,16 +181,19 @@
         </svg>
         {#each resources as resource (resource.name)}
           {@const point = graph.points.get(resource.name)!}
+          {@const label = [resource.name, resource.kind, resource.state, resource.health]
+            .filter(Boolean)
+            .join(', ')}
           <button
             class="node"
             style:left="{point.x}px"
             style:top="{point.y}px"
             style:width="{graph.cardWidth}px"
             style:height="{graph.cardHeight}px"
-            title={resource.name}
+            title={label}
             aria-label={resource.dependencies?.length
-              ? `${resource.name}, ${resource.state} ${resource.kind}. Depends on ${resource.dependencies.join(', ')}`
-              : undefined}
+              ? `${label}. Depends on ${resource.dependencies.join(', ')}`
+              : label}
             onmouseenter={() => (hover = resource.name)}
             onmouseleave={() => (hover = '')}
             onfocus={() => (focus = resource.name)}
@@ -201,7 +204,12 @@
             <span class="label">
               <strong>{resource.name}</strong>
               <span class="metadata">
-                <i class={health(resource)}></i>{resource.state}<span>·</span>{resource.kind}
+                <i class={stateClass(resource)}></i>{resource.state}<span>·</span>
+                {#if resource.health}
+                  <span style:color={healthColors[resource.health]}>{resource.health}</span>
+                {:else}
+                  {resource.kind}
+                {/if}
               </span>
             </span>
           </button>
@@ -366,7 +374,7 @@
   .compact .metadata {
     font-size: 10px;
     justify-content: center;
-    gap: 4px;
+    gap: 3px;
   }
   i {
     width: 6px;

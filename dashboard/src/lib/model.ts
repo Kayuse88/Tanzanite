@@ -1,4 +1,4 @@
-import type { Resource, ResourceAction, Session, Span, Telemetry } from './types.ts';
+import type { HealthStatus, Resource, ResourceAction, Session, Span, Telemetry } from './types.ts';
 
 export const sections = [
   'Overview',
@@ -24,10 +24,26 @@ export function workspace(session: Session) {
 export function transitioning(resource: Resource, action?: ResourceAction): Resource {
   if (!action) return resource;
   const state = { start: 'Starting', stop: 'Stopping', restart: 'Restarting' }[action];
-  return { ...resource, state, actions: [], pid: null, message: null };
+  // Never carry the previous workload's probe result into a new generation.
+  return {
+    ...resource,
+    state,
+    actions: [],
+    pid: null,
+    message: null,
+    health: undefined,
+    health_message: undefined
+  };
 }
 
-export function health(resource: Resource) {
+export const healthColors = {
+  Checking: 'var(--muted)',
+  Healthy: 'var(--green)',
+  Degraded: 'var(--amber)',
+  Unhealthy: 'var(--red)'
+} satisfies Record<HealthStatus, string>;
+
+export function stateClass(resource: Resource) {
   if (/^running$/i.test(resource.state)) return 'running';
   if (/^(starting|restarting|stopping|pending|waiting|creating)/i.test(resource.state)) return 'waiting';
   if (

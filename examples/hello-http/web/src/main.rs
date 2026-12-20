@@ -13,6 +13,9 @@ async fn main() -> Result<()> {
     let port: u16 = env::var("PORT").context("Host must set PORT")?.parse()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     println!("Listening on {}", listener.local_addr()?);
-    axum::serve(listener, Router::new().route("/", get(hello))).await?;
+    let app = Router::new()
+        .route("/", get(hello))
+        .route("/health", get(|| async { "ok" }));
+    axum::serve(listener, app).await?;
     Ok(())
 }

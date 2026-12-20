@@ -58,12 +58,21 @@ impl Controls {
         receiver
     }
 
-    pub fn finish(&self, name: &str, success: bool) {
+    // Console streams belong to a workload, including replacements that
+    // subsequently fail a health check or time out waiting for readiness.
+    pub fn recreated(&self, name: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .get_mut(name)
+            .expect("registered service")
+            .generation += 1;
+    }
+
+    pub fn finish(&self, name: &str) {
         let mut services = self.0.lock().unwrap();
         let service = services.get_mut(name).expect("registered service");
-        if matches!(service.busy.take(), Some(Action::Start | Action::Restart)) && success {
-            service.generation += 1;
-        }
+        service.busy = None;
     }
 }
 
@@ -86,6 +95,8 @@ impl Service {
             status.state = action.pending().into();
             status.pid = None;
             status.message = None;
+            status.health = None;
+            status.health_message = None;
             return &[];
         }
         // Once startup has finished, an absent workload means a failed or
@@ -240,10 +251,13 @@ mod tests {
         assert!(start(cache).is_ok());
         assert_eq!(start(task).unwrap_err().0, StatusCode::CONFLICT);
 
-        controls.finish(&api.name, false);
+        controls.finish(&api.name);
         assert_eq!(view(api).generation, 0);
         assert!(start(api).is_ok());
-        controls.finish(&api.name, true);
+        controls.recreated(&api.name);
+        assert_eq!(view(api).generation, 1);
+        assert!(view(api).actions.is_empty());
+        controls.finish(&api.name);
         assert_eq!(view(api).generation, 1);
         assert_eq!(view(cache).generation, 0);
     }

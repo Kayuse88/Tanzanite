@@ -43,6 +43,30 @@ The dashboard opens automatically for local services. Use `tanzanite run --no-op
 
 After startup, use the dashboard’s **Resources** list or run `tanzanite stop web`, `tanzanite start web` or `tanzanite restart web` to control one service. Other services keep running and published addresses stay the same. One-off tasks are excluded. Starting or restarting a container recreates it and may discard data stored inside it.
 
+## Wait for services and tasks
+
+The Host checks service health during startup and throughout the session. In this example the migration receives the database address and waits for its TCP check. Only a successful migration allows the API to start. The API exposes its own HTTP check.
+
+```rust
+let db = host.add_process("db", "./database")
+    .tcp("sql", 5432)
+    .with_tcp_health_check("sql")
+    .endpoint("sql");
+let migration = host.add_process("migrate", "./migrate")
+    .env("DB_ADDR", db.address())
+    .wait_for(&db)
+    .run_to_completion()
+    .resource_ref();
+host.add_process("api", "./api")
+    .env("DB_ADDR", db.address())
+    .listen_tcp("http", "PORT")
+    .with_http_health_check("/health")
+    .wait_for(db)
+    .wait_for_completion(migration);
+```
+
+Use the Resources page or `tanzanite ps` to see health separately from process state. See [health checks and startup dependencies](https://github.com/Kayuse88/Tanzanite#health-checks-and-startup-dependencies) for custom checks, timeouts and task ordering.
+
 ## Choose an integration
 
 Add the crates you need alongside `tanzanite-host`. Keep the Host and its integrations on the same release line, for example `cargo add tanzanite-rust@0.2`.

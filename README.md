@@ -64,7 +64,7 @@ tanzanite restart web
 
 Use **Stop** or **Restart** for a running service and **Start** for a stopped or exited service. The CLI also works with `--no-dashboard`. Select a specific Host with `--manifest-path <path>` or a specific run with `--run <id>`.
 
-The Host keeps the published endpoint addresses and leaves other resources running. Clients may see connection failures while a dependency is down. Start any stopped `wait_for_tcp` dependencies first. A restart uses the prepared executable and checks readiness again. It skips project builds and one-off startup tasks. Stopping a service keeps its last console output available until the next start.
+The Host keeps the published endpoint addresses and leaves other resources running. Clients may see connection failures while a dependency is down. Start any stopped dependencies first. A service declared with `wait_for` must also be healthy before you can start or restart its dependents. A restart uses the prepared executable and checks readiness again. It skips project builds and one-off startup tasks. Stopping a service keeps its last console output available until the next start.
 
 **Container data** can be lost when you start or restart a container. Tanzanite creates a new container from the declared image. Save any data you need outside the container first.
 
@@ -104,11 +104,13 @@ async fn main() -> Result<()> {
     let redis = host
         .add_container("cache", "redis:7")
         .tcp("redis", 6379)
+        .with_tcp_health_check("redis")
         .endpoint("redis");
     host.add_rust_app("api", "../api/Cargo.toml")
         .listen_tcp("http", "PORT")
         .env("REDIS_ADDR", redis.address())
-        .wait_for_tcp(redis);
+        .wait_for(redis)
+        .with_http_health_check("/ping");
     host.run().await
 }
 ```
@@ -118,6 +120,64 @@ With Docker or Podman running, launch this example using `tanzanite run --manife
 `tanzanite run` builds and launches the Host. Before starting DCP, the Host builds the projects registered with `add_rust_app()`. DCP launches the executable reported by Cargo directly, so `tanzanite ps` shows the service process PID. The Host resolves manifest paths relative to its working directory. By default, each service runs in the directory containing its manifest. To select a workspace member or binary, use an expression such as `host.add_rust_app("jobs", tanzanite_rust::RustApp::new("../Cargo.toml").package("backend").bin("worker"))`.
 
 The number in `.tcp(name, port)` is the **target port** on which the service listens. DCP assigns a separate loopback address and host port for clients. When you use `.listen_tcp("http", "PORT")` for a local process, DCP also assigns its listening port and passes it to the process as `PORT`. The call `.env(key, endpoint.address())` passes the address once it is available. The call `.wait_for_tcp(endpoint)` delays process registration until the backend accepts TCP connections. Currently, only host processes can receive endpoint address references through environment variables. You can pass `OTEL_SERVICE_NAME` and `OTEL_EXPORTER_OTLP_ENDPOINT` to instrumented services through the same `.env()` API.
+
+### Health checks and startup dependencies
+
+The [Redis example](examples/redis-api/host/src/main.rs) checks the Redis port and the API's `/ping` response. Run `tanzanite stop cache` to see the API stay **Running** while its health changes to **Unhealthy**. Run `tanzanite start cache` to restore it. The Resources page and `tanzanite ps` show the latest result and failure reason. The Host keeps checking after startup and leaves running dependents alone when a check fails.
+
+| Host API | When the dependent can start |
+| --- | --- |
+| `.wait_for_tcp(endpoint)` | The named backend port accepts a TCP connection. This is a one-time check on each launch. |
+| `.wait_for(service)` | DCP reports the service running, its endpoints are published and every configured check is healthy. Without checks, only the running state and published endpoints are required. |
+| `.wait_for_completion(task)` | A process marked with `.run_to_completion()` has exited with code 0. Failure stops startup and the Host cleans up the session. |
+
+You can pass a resource name, an owned `.resource_ref()` or a reference to one. For `wait_for`, passing an endpoint selects the owning service. The Host validates wait targets and rejects cycles before building any registered projects.
+
+For example, suppose `./migrate` and `./api` read the database address from `DB_ADDR`. The database process exposes an HTTP readiness endpoint in addition to its SQL port. This Host waits for database readiness, runs the migration once and starts the API only after migration succeeds.
+
+```rust
+let db = host.add_process("db", "./database")
+    .tcp("sql", 5432)
+    .tcp("admin", 8081)
+    .with_http_health_check_on("admin", "/ready")
+    .endpoint("sql");
+
+let migration = host.add_process("migrate", "./migrate")
+    .env("DB_ADDR", db.address())
+    .wait_for(&db)
+    .run_to_completion()
+    .resource_ref();
+
+host.add_process("api", "./api")
+    .env("DB_ADDR", db.address())
+    .listen_tcp("http", "PORT")
+    .with_http_health_check("/health")
+    .wait_for(db)
+    .wait_for_completion(migration);
+```
+
+Standalone tasks such as builds still run in declaration order before services. A task that waits on a resource, consumes an endpoint address or is the target of `wait_for_completion` runs alongside the services according to its dependencies. Only explicit waits delay a dependent. An address reference by itself supplies configuration as soon as DCP allocates the address. Tasks cannot expose ports or declare health checks. Restarting a service reuses successful task results for the current session.
+
+#### Configure a check
+
+- `with_http_health_check("/health")` sends a GET to the endpoint named `http`, or to the only endpoint on the service. Use `with_http_health_check_on("admin", "/ready")` for another endpoint. HTTP 2xx responses pass. The Host skips redirects and proxies.
+- `with_tcp_health_check("sql")` periodically opens a connection to the named backend port.
+- `with_health_check(name, callback)` accepts an async callback returning `tanzanite_host::HealthStatus` or `tanzanite_host::HealthReport`. It receives the resource name and a map of backend socket addresses. Use nonblocking operations and keep credentials out of report messages.
+
+```rust
+use tanzanite_host::HealthReport;
+
+host.add_process("worker", "./worker")
+    .with_health_check("index", |_| async {
+        if tokio::fs::try_exists("data/index.ready").await.unwrap_or(false) {
+            HealthReport::healthy()
+        } else {
+            HealthReport::degraded("Waiting for the local index")
+        }
+    });
+```
+
+Checks run in parallel with a two-second timeout per check. The Host repeats them two seconds after a healthy result and retries after 500 ms otherwise. **Checking**, **Degraded** and **Unhealthy** all block readiness. The Host prints `Application ready` after services have reached readiness and one-off tasks have succeeded. Checks run even with `--no-dashboard`.
 
 ### JavaScript apps
 
@@ -193,7 +253,7 @@ host.add_pnpm_exec("api", api, python)?.arg("server.py").listen_tcp("http", "POR
 
 Workspace paths are relative to the Host working directory. Both integrations support multiple calls to `.filter()` and pass the selectors to the respective tool unchanged. pnpm requires `pnpm-workspace.yaml`, and Turbo requires `turbo.json` or `turbo.jsonc`. To pass the DCP-assigned `PORT` to a Turbo dev task, add it to that task's `passThroughEnv`. Register each server that needs a port as its own Host resource with a package filter so you can inspect it individually with `ps` and `logs`. The PID belongs to the command DCP launches.
 
-To register a one-off pnpm script, use `host.add_pnpm_script("lint", workspace, "lint")?.run_to_completion();`. The Host runs one-off tasks in declaration order and starts services after all of them succeed. If the Host defines only one-off tasks, it cleans up the session and exits after the last task finishes. [Example with a Python API and a Node.js web app](examples/monorepo/README.md)
+To register a one-off pnpm script, use `host.add_pnpm_script("lint", workspace, "lint")?.run_to_completion();`. This standalone task runs before services start. Use [startup dependencies](#health-checks-and-startup-dependencies) to run a task after a service becomes ready. If the Host defines only one-off tasks, it cleans up the session and exits after the last task finishes. [Example with a Python API and a Node.js web app](examples/monorepo/README.md)
 
 #### Install dependencies once at the workspace root
 
@@ -297,7 +357,7 @@ Packaged releases work with the default settings. You can use the following sett
 | `TANZANITE_DCP_AUTO_INSTALL` | Set to `0` to prevent downloading DCP on a cache miss. Defaults to `1`. |
 | `TANZANITE_CACHE_DIR` | Overrides the user-specific cache directory for the bundled DCP and the Host’s verified NuGet package. Defaults to `~/Library/Caches/tanzanite` on macOS, `$XDG_CACHE_HOME/tanzanite` or `~/.cache/tanzanite` on Linux, and `%LOCALAPPDATA%\tanzanite` on Windows. |
 | `TANZANITE_RUNTIME_DIR` | Sets the user-specific absolute path for session registration files for running Hosts. |
-| `TANZANITE_RESOURCE_TIMEOUT_SECS` | Sets the timeout for service startup and each individual resource command. Defaults to 120 seconds. |
+| `TANZANITE_RESOURCE_TIMEOUT_SECS` | Sets the timeout for each service or dependency-linked task, including waits, and each resource command. Defaults to 120 seconds. Standalone pre-start tasks have no time limit. |
 | `TANZANITE_DASHBOARD` | Set to `0` to disable the dashboard and its OTLP receiver. Defaults to `1`. |
 | `TANZANITE_DASHBOARD_OPEN` | Set to `0` to suppress the browser or `1` to force it open. Unset uses [local dashboard defaults](#local-dashboard). CLI flags override environment settings. |
 
@@ -329,7 +389,7 @@ Run the local DCP integration tests for process cleanup, startup tasks, environm
 
 ```sh
 cargo test --locked -p tanzanite-host --lib dcp::pinned_dcp -- --ignored
-cargo test --locked -p tanzanite-host --test startup_tasks --test environment -- --ignored
+cargo test --locked -p tanzanite-host --test startup_tasks --test environment --test health_dependencies -- --ignored
 cargo test --locked -p tanzanite-cli --test dashboard -- --ignored
 ```
 

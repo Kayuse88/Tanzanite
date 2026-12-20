@@ -14,6 +14,7 @@ mod control;
 mod dashboard;
 mod dcp;
 mod environment;
+mod health;
 mod observe;
 mod runtime;
 
@@ -21,7 +22,8 @@ use std::ops::{Deref, DerefMut};
 
 use anyhow::Result;
 pub use tanzanite::{
-    AppModel, Container, EndpointRef, EnvValue, Process, Resource, ResourceBuilder,
+    AppModel, Container, EndpointRef, EnvValue, HealthCheck, HealthCheckContext, HealthReport,
+    HealthStatus, Process, Resource, ResourceBuilder, ResourceRef,
 };
 
 /// A local runtime for a Tanzanite application.

@@ -85,13 +85,12 @@ impl ResourceView {
             actions: &[],
             generation: 0,
             dependencies: spec
-                .wait_for
-                .iter()
+                .wait_dependencies()
                 .chain(spec.env.values().filter_map(|value| match value {
-                    EnvValue::Address(reference) => Some(reference),
+                    EnvValue::Address(reference) => Some(reference.resource.as_str()),
                     EnvValue::Literal(_) => None,
                 }))
-                .map(|r| r.resource.clone())
+                .map(str::to_owned)
                 .collect(),
         })
     }
@@ -181,6 +180,31 @@ mod tests {
     use super::*;
     use crate::Host;
     use serde_json::json;
+
+    #[test]
+    fn resource_dependencies_include_readiness_and_completion() {
+        let mut app = Host::new();
+        let db = app
+            .add_container("db", "postgres")
+            .tcp("sql", 5432)
+            .endpoint("sql");
+        app.add_process("migrate", "migrate")
+            .wait_for(&db)
+            .run_to_completion();
+        app.add_process("api", "server")
+            .wait_for("db")
+            .env("DB_ADDR", db.address())
+            .wait_for_completion("migrate");
+        app.validate().unwrap();
+        let observed = Observation::default();
+        let deps = |i: usize| {
+            ResourceView::new(&app.model().resources[i], &observed)
+                .unwrap()
+                .dependencies
+        };
+        assert_eq!(deps(1), BTreeSet::from(["db".into()]));
+        assert_eq!(deps(2), BTreeSet::from(["db".into(), "migrate".into()]));
+    }
 
     #[test]
     fn resource_view_preserves_status_and_only_exposes_display_metadata() {

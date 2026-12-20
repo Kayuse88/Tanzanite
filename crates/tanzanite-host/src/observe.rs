@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -8,11 +8,15 @@ use crate::dcp::{effective_address, endpoint_address, workload_status, DcpClient
 use anyhow::{bail, Context, Result};
 use futures_util::TryStreamExt;
 use serde_json::Value;
-use tanzanite::{AppModel, ResourceKindSpec, ResourceLifecycle, ResourceSpec, ResourceStatus};
+use tanzanite::{
+    AppModel, HealthReport, HealthStatus, ResourceKindSpec, ResourceLifecycle, ResourceSpec,
+    ResourceStatus,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_util::io::StreamReader;
+use tokio_util::sync::CancellationToken;
 
 use tanzanite::service_name;
 
@@ -42,7 +46,15 @@ pub(crate) struct Observation {
     // Each resource kind has exactly one writer, which replaces its full snapshot
     // after a disconnect before applying further watch events.
     objects: RwLock<BTreeMap<Kind, BTreeMap<String, Value>>>,
+    health: RwLock<BTreeMap<String, HealthSnapshot>>,
+    completed: RwLock<BTreeSet<String>>,
     changed: Notify,
+}
+
+#[derive(Default)]
+struct HealthSnapshot {
+    reset: CancellationToken,
+    report: Option<HealthReport>,
 }
 
 impl Observation {
@@ -120,6 +132,41 @@ impl Observation {
         let _ = tokio::time::timeout(Duration::from_millis(200), self.changed.notified()).await;
     }
 
+    pub(crate) fn health_reset(&self, name: &str) -> CancellationToken {
+        self.health
+            .write()
+            .unwrap()
+            .entry(name.to_owned())
+            .or_default()
+            .reset
+            .clone()
+    }
+
+    pub(crate) fn reset_health(&self, name: &str) {
+        if let Some(snapshot) = self.health.write().unwrap().remove(name) {
+            snapshot.reset.cancel();
+            self.changed.notify_waiters();
+        }
+    }
+
+    pub(crate) fn record_health(
+        &self,
+        name: &str,
+        reset: &CancellationToken,
+        report: HealthReport,
+    ) {
+        let mut health = self.health.write().unwrap();
+        // A response from before a restart cannot satisfy the new workload's readiness.
+        if reset.is_cancelled() {
+            return;
+        }
+        let snapshot = health.get_mut(name).expect("active health monitor");
+        if snapshot.report.as_ref() != Some(&report) {
+            snapshot.report = Some(report);
+            self.changed.notify_waiters();
+        }
+    }
+
     pub(crate) fn front(&self, service: &str) -> Result<Option<SocketAddr>> {
         let objects = self.objects.read().unwrap();
         match objects
@@ -170,6 +217,8 @@ impl Observation {
                 pid: None,
                 endpoints: BTreeMap::new(),
                 message: None,
+                health: None,
+                health_message: None,
             },
         };
         if spec.lifecycle == ResourceLifecycle::StartupTask {
@@ -178,6 +227,12 @@ impl Observation {
             // DCP reports intentional stops as a process or container exit.
             status.state = "Stopped".into();
             status.message = None;
+        }
+        if !spec.health_checks.is_empty() && status.state.eq_ignore_ascii_case("running") {
+            let health = self.health.read().unwrap();
+            let report = health.get(&spec.name).and_then(|h| h.report.as_ref());
+            status.health = Some(report.map_or(HealthStatus::Checking, |r| r.status));
+            status.health_message = report.and_then(|r| r.message.clone());
         }
         if let Some(services) = objects.get(&Kind::Service) {
             for ep in &spec.endpoints {
@@ -200,6 +255,17 @@ impl Observation {
             Some(object) => task_finished(&object["status"]),
             None => Ok(false),
         }
+    }
+
+    // Publish success only after the task's output has been drained. Its
+    // dependents can reuse this result on restart even if DCP drops the object.
+    pub(crate) fn mark_completed(&self, name: &str) {
+        self.completed.write().unwrap().insert(name.to_string());
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn completed(&self, name: &str) -> bool {
+        self.completed.read().unwrap().contains(name)
     }
 }
 
@@ -231,6 +297,38 @@ fn name(obj: &Value) -> Result<&str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_late_result_from_a_previous_workload_cannot_restore_health() {
+        let mut host = crate::Host::new();
+        host.add_process("api", "server")
+            .with_health_check("warmup", |_| async { HealthStatus::Healthy });
+        let spec = &host.model().resources[0];
+        let observed = Observation::default();
+        let status = || observed.status(spec).unwrap();
+        assert_eq!(status().health, None);
+        observed
+            .objects
+            .write()
+            .unwrap()
+            .entry(Kind::Executable)
+            .or_default()
+            .insert(
+                "api".into(),
+                json!({"metadata":{"name":"api"}, "status":{"state":"Running"}}),
+            );
+        let old = observed.health_reset("api");
+        observed.record_health("api", &old, HealthReport::healthy());
+        assert_eq!(status().health, Some(HealthStatus::Healthy));
+        observed.reset_health("api");
+        assert!(old.is_cancelled());
+        let current = observed.health_reset("api");
+        observed.record_health("api", &old, HealthReport::healthy());
+        assert_eq!(status().health, Some(HealthStatus::Checking));
+        observed.record_health("api", &current, HealthReport::degraded("warming up"));
+        assert_eq!(status().health, Some(HealthStatus::Degraded));
+        assert_eq!(status().health_message.as_deref(), Some("warming up"));
+    }
 
     #[test]
     fn intentional_stops_are_distinct_from_failed_exits() {

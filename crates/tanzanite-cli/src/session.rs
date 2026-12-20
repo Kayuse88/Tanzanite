@@ -112,29 +112,54 @@ async fn checked(response: Response) -> Result<Response> {
     Ok(response)
 }
 
+fn resource_table(resources: &[ResourceStatus]) -> String {
+    let show_health = resources.iter().any(|row| row.health.is_some());
+    let mut lines = vec![format!(
+        "{:<20} {:<12} {:<14} {:>7}  ENDPOINTS",
+        "NAME", "KIND", "STATE", "PID"
+    )];
+    for row in resources {
+        let mut endpoints = row
+            .endpoints
+            .iter()
+            .map(|(name, address)| format!("{name}={address}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if show_health && endpoints.is_empty() {
+            endpoints.push('-');
+        }
+        let pid = row.pid.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+        lines.push(format!(
+            "{:<20} {:<12} {:<14} {:>7}  {}",
+            row.name, row.kind, row.state, pid, endpoints
+        ));
+    }
+
+    // Keep the original columns and output for sessions without health checks.
+    if show_health {
+        let width = lines.iter().map(String::len).max().unwrap();
+        lines[0] = format!("{:<width$}  HEALTH", lines[0]);
+        for (line, row) in lines[1..].iter_mut().zip(resources) {
+            let status = row
+                .health
+                .map(|h| format!("{h:?}"))
+                .unwrap_or_else(|| "-".into());
+            *line = format!("{line:<width$}  {status}");
+        }
+    }
+    for (line, row) in lines[1..].iter_mut().zip(resources) {
+        for message in row.message.iter().chain(&row.health_message) {
+            line.push_str("\n  ");
+            line.push_str(message);
+        }
+    }
+    lines.join("\n")
+}
+
 impl ActiveSession {
     pub fn print_resources(&self) {
         println!("RUN {}", self.descriptor.run_id);
-        println!(
-            "{:<20} {:<12} {:<14} {:>7}  ENDPOINTS",
-            "NAME", "KIND", "STATE", "PID"
-        );
-        for row in &self.resources {
-            let endpoints = row
-                .endpoints
-                .iter()
-                .map(|(name, address)| format!("{name}={address}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let pid = row.pid.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
-            println!(
-                "{:<20} {:<12} {:<14} {:>7}  {}",
-                row.name, row.kind, row.state, pid, endpoints
-            );
-            if let Some(message) = &row.message {
-                println!("  {message}");
-            }
-        }
+        println!("{}", resource_table(&self.resources));
     }
 
     pub async fn control(&self, name: &str, action: &str) -> Result<()> {
@@ -181,6 +206,42 @@ impl ActiveSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ps_appends_health_only_when_reported_and_preserves_existing_columns() {
+        let worker: ResourceStatus = serde_json::from_value(serde_json::json!({
+            "name": "worker", "kind": "process", "state": "Running", "pid": 13, "endpoints": {}
+        }))
+        .unwrap();
+        let original = resource_table(std::slice::from_ref(&worker));
+        assert!(original.lines().next().unwrap().ends_with("  ENDPOINTS"));
+        assert!(original.lines().nth(1).unwrap().ends_with("13  "));
+
+        let api = ResourceStatus {
+            name: "api".into(),
+            endpoints: [("http".into(), "127.0.0.1:8000".into())].into(),
+            health: Some(tanzanite::HealthStatus::Unhealthy),
+            health_message: Some("HTTP 503".into()),
+            ..worker.clone()
+        };
+        let table = resource_table(&[worker, api]);
+        let mut lines = table.lines();
+        assert!(lines.next().unwrap().ends_with("  HEALTH"));
+        assert!(lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .eq(["worker", "process", "Running", "13", "-", "-"]));
+        assert!(lines.next().unwrap().split_whitespace().eq([
+            "api",
+            "process",
+            "Running",
+            "13",
+            "http=127.0.0.1:8000",
+            "Unhealthy"
+        ]));
+        assert_eq!(lines.next(), Some("  HTTP 503"));
+    }
 
     #[test]
     fn resource_name_is_one_path_segment() {

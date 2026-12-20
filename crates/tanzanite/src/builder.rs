@@ -3,12 +3,13 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 use crate::{
-    AppModel, EndpointRef, EndpointSpec, EndpointTarget, EnvValue, ResourceKindSpec,
-    ResourceLifecycle, ResourceSpec,
+    AppModel, EndpointRef, EndpointSpec, EndpointTarget, EnvValue, HealthCheck, HealthCheckContext,
+    HealthReport, ResourceKindSpec, ResourceLifecycle, ResourceRef, ResourceSpec,
 };
 
 /// A deferred process build that yields its executable path.
@@ -100,6 +101,9 @@ impl ResourceBuilder {
             endpoints: Vec::new(),
             env: BTreeMap::new(),
             wait_for: Vec::new(),
+            wait_for_ready: Vec::new(),
+            wait_for_completion: Vec::new(),
+            health_checks: Vec::new(),
         });
         Resource {
             spec: self
@@ -134,9 +138,9 @@ pub struct Resource<'a, K> {
 }
 
 impl Resource<'_, Process> {
-    /// Run this process once before services start. Startup tasks run in
-    /// declaration order and can use literal environment variables. A nonzero
-    /// exit stops startup. A task-only Host exits after the final task.
+    /// Run once and stop startup on a nonzero exit. Tasks without incoming or
+    /// outgoing waits or endpoint references run in order before services start.
+    /// Other tasks can run after services become ready, for example to migrate a DB.
     pub fn run_to_completion(&mut self) -> &mut Self {
         self.spec.lifecycle = ResourceLifecycle::StartupTask;
         self
@@ -188,13 +192,94 @@ impl<K> Resource<'_, K> {
         }
     }
 
+    /// Capture a reference for another resource to wait on.
+    pub fn resource_ref(&self) -> ResourceRef {
+        self.spec.name.clone().into()
+    }
+
     pub fn env(&mut self, name: impl Into<String>, value: impl Into<EnvValue>) -> &mut Self {
         self.spec.env.insert(name.into(), value.into());
         self
     }
 
+    /// Wait for a specific backend port to accept TCP connections.
     pub fn wait_for_tcp(&mut self, endpoint: EndpointRef) -> &mut Self {
         self.spec.wait_for.push(endpoint);
+        self
+    }
+
+    /// Wait for a service to be running and its configured health checks to pass.
+    /// Passing an endpoint reference selects its owning service.
+    pub fn wait_for(&mut self, service: impl Into<ResourceRef>) -> &mut Self {
+        self.spec.wait_for_ready.push(service.into());
+        self
+    }
+
+    /// Wait until a process marked with [`Resource::run_to_completion`] exits successfully.
+    ///
+    /// ```
+    /// use tanzanite::ResourceBuilder;
+    ///
+    /// let mut app = ResourceBuilder::new();
+    /// let db = app.add_process("db", "database")
+    ///     .tcp("sql", 5432).with_tcp_health_check("sql").endpoint("sql");
+    /// let migrate = app.add_process("migrate", "migrate")
+    ///     .env("DB_ADDR", db.address()).wait_for(&db)
+    ///     .run_to_completion().resource_ref();
+    /// app.add_process("api", "api").wait_for_completion(migrate);
+    /// app.validate()?;
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn wait_for_completion(&mut self, task: impl Into<ResourceRef>) -> &mut Self {
+        self.spec.wait_for_completion.push(task.into());
+        self
+    }
+
+    /// Check an HTTP path on the endpoint named `http` or the service's only endpoint.
+    pub fn with_http_health_check(&mut self, path: impl Into<String>) -> &mut Self {
+        self.spec.health_checks.push(HealthCheck::Http {
+            endpoint: None,
+            path: path.into(),
+        });
+        self
+    }
+
+    /// Check an HTTP path on a specific endpoint of this service.
+    pub fn with_http_health_check_on(
+        &mut self,
+        endpoint: impl Into<String>,
+        path: impl Into<String>,
+    ) -> &mut Self {
+        self.spec.health_checks.push(HealthCheck::Http {
+            endpoint: Some(endpoint.into()),
+            path: path.into(),
+        });
+        self
+    }
+
+    /// Check that the service accepts connections on the named TCP endpoint.
+    pub fn with_tcp_health_check(&mut self, endpoint: impl Into<String>) -> &mut Self {
+        self.spec.health_checks.push(HealthCheck::Tcp {
+            endpoint: endpoint.into(),
+        });
+        self
+    }
+
+    /// Register an asynchronous service check returning a [`HealthReport`] or
+    /// [`crate::HealthStatus`]. The Host supplies current backend addresses on each call.
+    pub fn with_health_check<F, Fut>(&mut self, name: impl Into<String>, check: F) -> &mut Self
+    where
+        F: Fn(HealthCheckContext) -> Fut + Send + Sync + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: Into<HealthReport>,
+    {
+        self.spec.health_checks.push(HealthCheck::Custom {
+            name: name.into(),
+            check: Arc::new(move |ctx| {
+                let result = check(ctx);
+                Box::pin(async move { result.await.into() })
+            }),
+        });
         self
     }
 }
@@ -238,9 +323,8 @@ fn validate(model: &AppModel) -> Result<()> {
         );
         if resource.lifecycle == ResourceLifecycle::StartupTask {
             ensure!(
-                resource.endpoints.is_empty() && resource.wait_for.is_empty()
-                    && resource.env.values().all(|v| matches!(v, EnvValue::Literal(_))),
-                "startup task '{name}' runs before services and cannot publish, wait for, or reference an endpoint"
+                resource.endpoints.is_empty() && resource.health_checks.is_empty(),
+                "startup task '{name}' cannot publish endpoints or have health checks"
             );
         }
         match &resource.kind {
@@ -290,8 +374,40 @@ fn validate(model: &AppModel) -> Result<()> {
                 "invalid environment key on '{name}'"
             );
         }
+        for check in &resource.health_checks {
+            check.validate(resource)?;
+        }
     }
     for resource in &model.resources {
+        for (references, required, method, target) in [
+            (
+                &resource.wait_for_ready,
+                ResourceLifecycle::Service,
+                "wait_for",
+                "service",
+            ),
+            (
+                &resource.wait_for_completion,
+                ResourceLifecycle::StartupTask,
+                "wait_for_completion",
+                "startup task",
+            ),
+        ] {
+            for reference in references {
+                let dependency = resources.get(reference.name.as_str()).with_context(|| {
+                    format!(
+                        "'{}' references unknown resource '{}' in {method}",
+                        resource.name, reference.name
+                    )
+                })?;
+                ensure!(
+                    dependency.lifecycle == required,
+                    "{method} on '{}' requires a {target}, got '{}'",
+                    resource.name,
+                    reference.name
+                );
+            }
+        }
         for reference in resource
             .wait_for
             .iter()
@@ -326,16 +442,12 @@ fn validate(model: &AppModel) -> Result<()> {
         }
     }
     // An address reference can be resolved as soon as a Service exists. Only explicit
-    // readiness edges participate in cycle detection.
+    // waits participate in cycle detection.
     let mut done = BTreeSet::new();
     while done.len() < resources.len() {
         let before = done.len();
         for (name, resource) in &resources {
-            if resource
-                .wait_for
-                .iter()
-                .all(|e| done.contains(e.resource.as_str()))
-            {
+            if resource.wait_dependencies().all(|r| done.contains(r)) {
                 done.insert(*name);
             }
         }
@@ -387,22 +499,73 @@ mod tests {
             app.model().resources[0].lifecycle,
             ResourceLifecycle::StartupTask
         );
+        assert!(app.model().is_pre_start_task(&app.model().resources[0]));
+        app.add_process("web", "web").wait_for_completion("assets");
+        app.validate().unwrap();
+        assert!(!app.model().is_pre_start_task(&app.model().resources[0]));
     }
 
     #[test]
-    fn startup_tasks_reject_service_dependencies_and_ports_before_launch() {
-        for case in ["port", "address", "wait"] {
+    fn tasks_can_reference_services_and_gate_other_tasks_and_services() {
+        let mut app = ResourceBuilder::new();
+        let db = app
+            .add_container("db", "postgres")
+            .tcp("sql", 5432)
+            .with_tcp_health_check("sql")
+            .endpoint("sql");
+        let migrate = app
+            .add_process("migrate", "migrate")
+            .env("DB_ADDR", db.address())
+            .wait_for(&db)
+            .run_to_completion()
+            .resource_ref();
+        app.add_process("seed", "seed")
+            .wait_for_completion(&migrate)
+            .run_to_completion();
+        app.add_process("api", "api")
+            .wait_for(db)
+            .wait_for_completion("seed");
+        app.validate().unwrap();
+        let resources = &app.model().resources;
+        assert!(resources.iter().all(|r| !app.model().is_pre_start_task(r)));
+        assert_eq!(resources[1].wait_for_ready, vec![ResourceRef::from("db")]);
+        assert_eq!(resources[2].wait_for_completion, vec![migrate]);
+        assert_eq!(
+            resources[3].wait_dependencies().collect::<Vec<_>>(),
+            ["db", "seed"]
+        );
+    }
+
+    #[test]
+    fn a_task_that_needs_only_an_address_or_tcp_still_waits_for_service_setup() {
+        let mut app = ResourceBuilder::new();
+        let api = app
+            .add_process("api", "server")
+            .listen_tcp("http", "PORT")
+            .endpoint("http");
+        app.add_process("config", "write")
+            .env("API", api.address())
+            .run_to_completion();
+        app.add_process("ping", "probe")
+            .wait_for_tcp(api)
+            .run_to_completion();
+        app.validate().unwrap();
+        assert!(app
+            .model()
+            .resources
+            .iter()
+            .all(|r| !app.model().is_pre_start_task(r)));
+    }
+
+    #[test]
+    fn startup_tasks_cannot_publish_endpoints_or_have_health_checks() {
+        for case in ["port", "check"] {
             let mut app = ResourceBuilder::new();
-            let api = app
-                .add_process("api", "server")
-                .listen_tcp("http", "PORT")
-                .endpoint("http");
             let mut task = app.add_process("build", "builder");
             task.run_to_completion();
             match case {
                 "port" => task.listen_tcp("http", "PORT"),
-                "address" => task.env("API", api.address()),
-                _ => task.wait_for_tcp(api),
+                _ => task.with_health_check("custom", |_| async { HealthReport::healthy() }),
             };
             assert!(app
                 .validate()
@@ -410,6 +573,50 @@ mod tests {
                 .to_string()
                 .contains("startup task 'build'"));
         }
+    }
+
+    #[test]
+    fn resource_waits_validate_missing_targets_and_lifecycle() {
+        for (completion, target, problem) in [
+            (false, "ghost", "unknown resource"),
+            (true, "ghost", "unknown resource"),
+            (false, "build", "requires a service"),
+            (true, "server", "requires a startup task"),
+        ] {
+            let mut app = ResourceBuilder::new();
+            app.add_process("build", "build").run_to_completion();
+            app.add_process("server", "server");
+            let mut client = app.add_process("client", "client");
+            if completion {
+                client.wait_for_completion(target.to_owned());
+            } else {
+                client.wait_for(target);
+            }
+            let error = app.validate().unwrap_err().to_string();
+            assert!(error.contains(problem) && error.contains(target), "{error}");
+        }
+    }
+
+    #[test]
+    fn detects_cycles_across_tcp_readiness_and_task_completion() {
+        let mut app = ResourceBuilder::new();
+        let db = app
+            .add_process("db", "database")
+            .tcp("sql", 5432)
+            .wait_for("api")
+            .endpoint("sql");
+        let migration = app
+            .add_process("migration", "migrate")
+            .run_to_completion()
+            .wait_for_tcp(db)
+            .resource_ref();
+        app.add_process("api", "server")
+            .wait_for_completion(migration);
+        let error = app.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("cyclic") && error.contains("api, db, migration"),
+            "{error}"
+        );
     }
 
     #[test]

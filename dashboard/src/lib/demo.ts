@@ -15,6 +15,7 @@ function resource(
     command,
     pid,
     state: 'Running',
+    health: protocol === 'http' ? 'Healthy' : undefined,
     actions: ['stop', 'restart'],
     endpoints: port ? { [protocol]: 'localhost:' + port } : {},
     dependencies,
@@ -33,6 +34,8 @@ export function demoAction(session: Session, name: string, action: ResourceActio
         ...r,
         generation,
         state: running ? 'Running' : 'Stopped',
+        health: running && r.endpoints.http ? 'Healthy' : undefined,
+        health_message: undefined,
         actions: running ? ['stop', 'restart'] : ['start'],
         pid: running && r.kind === 'process' ? 11000 + generation * 100 + index : null
       };
@@ -48,7 +51,11 @@ export function exampleSession(now: number): Session {
     startedAt: now - 5250000,
     resources: [
       resource('web-frontend', 'svelte-kit', 5173, 'http', ['api-service', 'auth-service'], 10912),
-      resource('api-service', 'rust-api', 8080, 'http', ['postgres', 'redis', 'rabbitmq'], 10913),
+      {
+        ...resource('api-service', 'rust-api', 8080, 'http', ['postgres', 'redis', 'rabbitmq'], 10913),
+        health: 'Unhealthy',
+        health_message: 'HTTP health check returned 503'
+      },
       resource('auth-service', 'node', 3001, 'http', ['postgres', 'redis'], 10915),
       resource('worker', 'python3', 0, '', ['rabbitmq', 'postgres'], 10918),
       resource('postgres', 'postgres:16', 5432, 'tcp', [], null),

@@ -1,9 +1,12 @@
 export type ResourceAction = 'start' | 'stop' | 'restart';
+export type HealthStatus = 'Checking' | 'Healthy' | 'Degraded' | 'Unhealthy';
 
 export interface Resource {
   name: string;
   kind: string;
   state: string;
+  health?: HealthStatus;
+  health_message?: string;
   actions: ResourceAction[];
   generation?: number;
   pid: number | null;

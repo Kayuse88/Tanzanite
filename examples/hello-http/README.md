@@ -6,7 +6,7 @@ The Host registers a separate Rust HTTP server package with `add_rust_app("web",
 cargo run -p hello-http
 ```
 
-The Host prepares DCP on first use and opens the dashboard. Click the `web` endpoint to see `Hello from Tanzanite!`, then check **Console logs** for `GET /`. Set `TANZANITE_DASHBOARD_OPEN=0` to keep the dashboard accessible without opening a browser.
+The Host prepares DCP on first use and opens the dashboard. It waits for `GET /health` to succeed before printing `Application ready`. Look for **Healthy** next to **Running** on the Resources page or in `tanzanite ps`. Click the `web` endpoint to see `Hello from Tanzanite!`, then check **Console logs** for `GET /`. Set `TANZANITE_DASHBOARD_OPEN=0` to keep the dashboard accessible without opening a browser.
 
 To use an installed CLI instead, run the Host from the example directory. If you extracted the release to `target/tanzanite-bin/` in the repository, replace `tanzanite` in the command below with `../../target/tanzanite-bin/tanzanite`. [Set up the Tanzanite CLI](../../README.md#run-a-packaged-release)
 

@@ -2,7 +2,7 @@
   import { ArrowRight, Star, SquareTerminal, Logs, Waypoints, ChartSpline } from '@lucide/svelte';
   import type { Snippet } from 'svelte';
   import type { Resource, ResourceAction } from './types';
-  import { health, type Navigate } from './model';
+  import { healthColors, stateClass, type Navigate } from './model';
   import Modal from './Modal.svelte';
   import Endpoint from './Endpoint.svelte';
   import ResourceIcon from './ResourceIcon.svelte';
@@ -50,7 +50,14 @@
   {@render children()}
   <dl>
     <dt>Status</dt>
-    <dd><span class={'status ' + health(resource)}><i></i>{resource.state}</span></dd>
+    <dd><span class={'status ' + stateClass(resource)}><i></i>{resource.state}</span></dd>
+    {#if resource.health}
+      <dt>Health</dt>
+      <dd>
+        <span class="status" style:color={healthColors[resource.health]}><i></i>{resource.health}</span>
+        {#if resource.health_message}<div>{resource.health_message}</div>{/if}
+      </dd>
+    {/if}
     <dt>Type</dt>
     <dd>{resource.kind}</dd>
     {#if resource.command}<dt>{resource.kind === 'container' ? 'Image' : 'Executable'}</dt>

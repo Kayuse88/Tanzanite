@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    Activity,
     List,
     Workflow,
     ListFilter,
@@ -15,7 +16,7 @@
   import ResourceActions from './ResourceActions.svelte';
   import Graph from './Graph.svelte';
   import Endpoint from './Endpoint.svelte';
-  import { buckets, health } from './model';
+  import { buckets, healthColors, stateClass } from './model';
   import type { Resource, ResourceAction, Telemetry } from './types';
 
   let {
@@ -42,6 +43,7 @@
   let query = $state('');
   let kind = $state('');
   let statusFilter = $state('');
+  let healthFilter = $state('');
   let order = $state('');
   let ascending = $state(true);
   let filtered = $derived.by(() => {
@@ -49,6 +51,7 @@
       (r) =>
         (!kind || kind === r.kind) &&
         (!statusFilter || statusFilter === r.state) &&
+        (!healthFilter || healthFilter === r.health) &&
         (r.name + ' ' + r.command + ' ' + Object.values(r.endpoints).join(' '))
           .toLowerCase()
           .includes(query.toLowerCase().trim())
@@ -86,6 +89,7 @@
     query = '';
     kind = '';
     statusFilter = '';
+    healthFilter = '';
   }
 </script>
 
@@ -138,6 +142,12 @@
           >{s}</option
         >{/each}</select
     >
+    {#if healthFilter || resources.some((r) => r.health)}
+      <select bind:value={healthFilter} aria-label="Resource health">
+        <option value="">All health statuses</option>
+        {#each Object.keys(healthColors) as health}<option>{health}</option>{/each}
+      </select>
+    {/if}
     <button class="icon" title="Clear filters" aria-label="Clear filters" onclick={reset}
       ><X size={16} /></button
     >
@@ -188,7 +198,14 @@
                 {resource.kind}
               </div>
             </td>
-            <td class="state"><span class={'status ' + health(resource)}><i></i>{resource.state}</span></td>
+            <td class="state">
+              <span class={'status ' + stateClass(resource)}><i></i>{resource.state}</span>
+              {#if resource.health}
+                <span class="status health" style:color={healthColors[resource.health]}>
+                  <Activity size={12} aria-hidden="true" />{resource.health}
+                </span>
+              {/if}
+            </td>
             <td class="endpoint">
               {#if entries.length}
                 <Endpoint name={entries[0][0]} address={entries[0][1]} {demo} />
@@ -239,6 +256,11 @@
   }
   .state {
     width: 17%;
+  }
+  .health {
+    display: flex;
+    gap: 4px;
+    font-size: 11px;
   }
   .endpoint {
     width: 24%;

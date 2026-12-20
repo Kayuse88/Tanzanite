@@ -4,8 +4,8 @@ import {
   buckets,
   endpointUrl,
   groupTraces,
-  health,
   selectTelemetry,
+  stateClass,
   summary,
   transitioning
 } from '../src/lib/model.ts';
@@ -75,11 +75,27 @@ test('demo windows retain trace and log identities as the time range changes', (
   assert.deepEqual(selectTelemetry(long, undefined, now, 5), short);
 });
 
+test('health results remain separate from process state and clear on restart', () => {
+  const session = exampleSession(0);
+  const api = session.resources[1];
+  assert.equal(api.health, 'Unhealthy');
+  assert.equal(stateClass(api), 'running');
+  assert.match(api.health_message!, /503/);
+  const pending = transitioning(api, 'restart');
+  assert.equal(pending.health, undefined);
+  assert.equal(pending.health_message, undefined);
+  const restarted = demoAction(session, api.name, 'restart').resources[1];
+  assert.equal(restarted.health, 'Healthy');
+  assert.equal(restarted.health_message, undefined);
+  assert.equal(stateClass(restarted), 'running');
+  assert.equal(session.resources.find((r) => r.name === 'worker')?.health, undefined);
+});
+
 test('commands suppress further actions until the resource has settled', () => {
   const resource = exampleSession(0).resources[0];
   for (const action of ['start', 'stop', 'restart'] as const) {
     const busy = transitioning(resource, action);
-    assert.equal(health(busy), 'waiting');
+    assert.equal(stateClass(busy), 'waiting');
     assert.deepEqual(busy.actions, []);
     assert.equal(busy.pid, null);
   }
@@ -92,10 +108,12 @@ test('demo controls leave other services and public endpoints intact', () => {
   const [web] = initial.resources;
   const stopped = demoAction(initial, web.name, 'stop');
   assert.equal(stopped.resources[0].state, 'Stopped');
+  assert.equal(stopped.resources[0].health, undefined);
   assert.deepEqual(stopped.resources[0].actions, ['start']);
   assert.equal(stopped.resources[0].pid, null);
   assert.deepEqual(stopped.resources.slice(1), initial.resources.slice(1));
   const started = demoAction(stopped, web.name, 'start');
+  assert.equal(started.resources[0].health, 'Healthy');
   assert.deepEqual(started.resources[0].actions, ['stop', 'restart']);
   assert.notEqual(started.resources[0].pid, web.pid);
   assert.deepEqual(started.resources[0].endpoints, web.endpoints);
@@ -113,7 +131,7 @@ test('links are limited to web endpoints on loopback and exit failures are visib
   assert.equal(endpointUrl('tcp', '127.0.0.1:6379'), null);
   assert.equal(endpointUrl('http', 'localhost:5000@example.org'), null);
   assert.equal(
-    health({ ...exampleSession(0).resources[0], state: 'Exited', message: 'exit code 1' }),
+    stateClass({ ...exampleSession(0).resources[0], state: 'Exited', message: 'exit code 1' }),
     'error'
   );
 });

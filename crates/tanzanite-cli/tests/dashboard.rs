@@ -38,6 +38,7 @@ async fn check_web_controls(
             .context("web disappeared from the running Host")
     };
     let web = snapshot().await?;
+    ensure!(web["health"] == "Healthy");
     let endpoint = web["endpoints"]["http"]
         .as_str()
         .context("missing HTTP address")?;
@@ -48,6 +49,7 @@ async fn check_web_controls(
         let actions = current["actions"].as_array().context("missing actions")?;
         if action == "stop" {
             ensure!(current["state"] == "Stopped" && current["pid"].is_null());
+            ensure!(current["health"].is_null());
             ensure!(actions.iter().any(|a| a == "start"));
             let output = client
                 .get(format!("http://{}/v1/logs/web", session.address))
@@ -61,13 +63,14 @@ async fn check_web_controls(
             continue;
         }
         ensure!(current["state"] == "Running");
+        ensure!(current["health"] == "Healthy");
         ensure!(current["generation"] == if action == "restart" { 1 } else { 2 });
         ensure!(actions.iter().any(|a| a == "stop") && actions.iter().any(|a| a == "restart"));
         let next = current["pid"].as_u64().context("missing new PID")?;
         ensure!(next != pid, "{action} reused web's previous PID");
         pid = next;
         ensure!(current["endpoints"]["http"] == endpoint);
-        // DCP can report Running before the new process starts accepting requests.
+        // A healthy backend and the DCP proxy can update independently.
         timeout(Duration::from_secs(15), async {
             loop {
                 if let Ok(response) = client.get(format!("http://{endpoint}/")).send().await {
@@ -133,6 +136,7 @@ async fn check_and_stop_dashboard(
     ensure!(sessions.len() == 1 && sessions[0]["id"] == session.run_id);
     let web = &sessions[0]["resources"][0];
     ensure!(web["name"] == "web" && web["state"] == "Running");
+    ensure!(web["health"] == "Healthy");
     ensure!(web["endpoints"]["http"].is_string());
 
     let origin = url.origin().ascii_serialization();

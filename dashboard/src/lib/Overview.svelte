@@ -11,7 +11,7 @@
     ChartSpline
   } from '@lucide/svelte';
   import Chart from './Chart.svelte';
-  import { buckets, formatNumber, health, summary, type Trace } from './model';
+  import { buckets, formatNumber, stateClass, summary, type Trace } from './model';
   import type { Session, Telemetry } from './types';
   let {
     traces,
@@ -51,7 +51,7 @@
             icon: Radio,
             color: 'var(--green)',
             value:
-              session.resources.filter((r) => health(r) === 'running').length +
+              session.resources.filter((r) => stateClass(r) === 'running').length +
               ' / ' +
               session.resources.length
           },

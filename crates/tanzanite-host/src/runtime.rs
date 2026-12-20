@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use crate::dcp::{DcpClient, DcpSession, DcpStartCancelled, Kind};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use futures_util::future;
+use futures_util::{future, stream, TryStreamExt};
 use tanzanite::{
-    AppModel, EndpointTarget, EnvValue, ResourceKindSpec, ResourceLifecycle, ResourceSpec,
-    SessionDescriptor,
+    AppModel, EndpointTarget, EnvValue, HealthStatus, ResourceKindSpec, ResourceLifecycle,
+    ResourceSpec, ResourceStatus, SessionDescriptor,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -237,13 +237,12 @@ fn signals(stop: CancellationToken) -> Result<tokio::task::JoinSet<Result<()>>> 
 
 async fn run_resources(api: &Api, current: &Path, deadline: Duration) -> Result<()> {
     let (model, client, observed) = (&api.model, &api.client, &api.observed);
-    for task in model
+    let (pre_start, scheduled): (Vec<_>, Vec<_>) = model
         .resources
         .iter()
-        .filter(|r| r.lifecycle == ResourceLifecycle::StartupTask)
-    {
-        eprintln!("Running startup task '{}'", task.name);
-        launch_one(task, client, observed, current, None)
+        .partition(|r| model.is_pre_start_task(r));
+    for task in pre_start {
+        launch_one(task, api, current, None)
             .await
             .with_context(|| format!("running startup task '{}'", task.name))?;
     }
@@ -258,30 +257,42 @@ async fn run_resources(api: &Api, current: &Path, deadline: Duration) -> Result<
     )
     .await
     .context("timed out creating DCP services")??;
-    let resources = model
-        .resources
-        .iter()
-        .filter(|r| r.lifecycle == ResourceLifecycle::Service);
-    future::try_join_all(resources.clone().map(|r| async move {
-        timeout(deadline, launch_one(r, client, observed, current, None))
-            .await
-            .with_context(|| format!("timed out starting resource '{}'", r.name))?
-            .with_context(|| format!("starting resource '{}'", r.name))
-    }))
-    .await?;
+    // A task with dependencies participates in the same graph as services.
+    // Keep the probes alive during startup, normal operation and restarts.
+    let _checks = crate::health::start(model, observed)?;
+    // Report failures in completion order, even in large graphs where a
+    // dependent waiting on a failed migration is declared ahead of the task.
+    stream::iter(scheduled.iter().copied().map(Ok))
+        .try_for_each_concurrent(None, |r| async move {
+            timeout(deadline, launch_one(r, api, current, None))
+                .await
+                .map_err(|_| startup_timeout(r, &api.model, observed, deadline))?
+                .with_context(|| format!("starting resource '{}'", r.name))
+        })
+        .await?;
 
     // The Host owns in-flight commands. Disconnecting an HTTP client cannot
     // interrupt a restart, and shutdown drops all workers before DCP cleanup.
-    let workers = resources
+    let workers = scheduled
+        .into_iter()
+        .filter(|r| r.lifecycle == ResourceLifecycle::Service)
         .map(|spec| {
             let mut commands = api.controls.register(&spec.name);
             async move {
                 while let Some(command) = commands.recv().await {
                     let operation = apply_action(command.action, spec, api, current);
                     let result = timeout(deadline, operation).await.unwrap_or_else(|_| {
-                        Err(anyhow!("timed out after {}s", deadline.as_secs()))
+                        if command.action == Action::Stop {
+                            Err(anyhow!(
+                                "timed out after {}s stopping resource '{}'",
+                                deadline.as_secs(),
+                                spec.name
+                            ))
+                        } else {
+                            Err(startup_timeout(spec, model, observed, deadline))
+                        }
                     });
-                    api.controls.finish(&spec.name, result.is_ok());
+                    api.controls.finish(&spec.name);
                     let _ = command.reply.send(result);
                 }
             }
@@ -306,48 +317,134 @@ async fn apply_action(
         while observed.registered(spec) && !terminal(&observed.status(spec)?.state) {
             observed.change_or_tick().await;
         }
+        observed.reset_health(&spec.name);
         return Ok(());
     }
-    // Fail before replacing a working service if a required dependency has
-    // been stopped. The usual TCP probe below still checks real readiness.
-    for reference in &spec.wait_for {
-        let dependency = api
-            .model
-            .resources
-            .iter()
-            .find(|r| r.name == reference.resource)
-            .expect("validated dependency");
-        if !observed
-            .status(dependency)?
-            .state
-            .eq_ignore_ascii_case("running")
-        {
-            bail!("start '{}' first", dependency.name);
+    launch_one(spec, api, current, Some(action)).await
+}
+
+fn ready(spec: &ResourceSpec, status: &ResourceStatus) -> bool {
+    status.state.eq_ignore_ascii_case("running")
+        && status.endpoints.len() == spec.endpoints.len()
+        && (spec.health_checks.is_empty() || status.health == Some(HealthStatus::Healthy))
+}
+
+fn dependency<'a>(model: &'a AppModel, name: &str) -> &'a ResourceSpec {
+    model
+        .resources
+        .iter()
+        .find(|r| r.name == name)
+        .expect("validated dependency")
+}
+
+fn startup_timeout<'a>(
+    spec: &'a ResourceSpec,
+    model: &'a AppModel,
+    observed: &Observation,
+    deadline: Duration,
+) -> anyhow::Error {
+    let mut message = format!(
+        "timed out after {}s starting resource '{}'",
+        deadline.as_secs(),
+        spec.name
+    );
+    let mut pending = vec![spec];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(resource) = pending.pop() {
+        if !seen.insert(&resource.name) || observed.completed(&resource.name) {
+            continue;
+        }
+        if let Ok(status) = observed.status(resource) {
+            if let Some(health) = status.health.filter(|h| *h != HealthStatus::Healthy) {
+                message.push_str(&format!(", '{}' is {health:?}", resource.name));
+                if let Some(reason) = status.health_message {
+                    message.push_str(&format!(" ({reason})"));
+                }
+            } else if resource.lifecycle == ResourceLifecycle::StartupTask
+                && resource.name != spec.name
+            {
+                message.push_str(&format!(", task '{}' is {}", resource.name, status.state));
+            }
+            if status.state == "Pending" {
+                pending.extend(
+                    resource
+                        .wait_dependencies()
+                        .map(|name| dependency(model, name)),
+                );
+            }
         }
     }
-    launch_one(spec, client, observed, current, Some(action)).await
+    anyhow!(message)
+}
+
+async fn wait_for_dependencies(
+    spec: &ResourceSpec,
+    model: &AppModel,
+    observed: &Observation,
+    command: bool,
+) -> Result<()> {
+    // Failed tasks abort the startup future. Only a successful exit unblocks a waiter.
+    while !spec
+        .wait_for_completion
+        .iter()
+        .all(|r| observed.completed(&r.name))
+    {
+        observed.change_or_tick().await;
+    }
+    loop {
+        let mut satisfied = true;
+        for reference in &spec.wait_for_ready {
+            let target = dependency(model, &reference.name);
+            let status = observed.status(target)?;
+            if !ready(target, &status) {
+                if command || terminal(&status.state) {
+                    bail!(
+                        "dependency '{}' is not ready ({})",
+                        target.name,
+                        status.health_message.as_deref().unwrap_or(&status.state)
+                    );
+                }
+                satisfied = false;
+            }
+        }
+        for reference in &spec.wait_for {
+            if command
+                && !observed
+                    .status(dependency(model, &reference.resource))?
+                    .state
+                    .eq_ignore_ascii_case("running")
+            {
+                bail!("start '{}' first", reference.resource);
+            }
+            let service = service_name(&reference.resource, &reference.endpoint);
+            let Some(addr) = observed.back(&service)? else {
+                satisfied = false;
+                continue;
+            };
+            if !matches!(
+                timeout(Duration::from_secs(1), TcpStream::connect(addr)).await,
+                Ok(Ok(_))
+            ) {
+                satisfied = false;
+            }
+        }
+        if satisfied {
+            return Ok(());
+        }
+        observed.change_or_tick().await;
+    }
 }
 
 async fn launch_one(
     spec: &ResourceSpec,
-    client: &DcpClient,
-    observed: &Observation,
+    api: &Api,
     current: &Path,
     action: Option<Action>,
 ) -> Result<()> {
-    for reference in &spec.wait_for {
-        let service = service_name(&reference.resource, &reference.endpoint);
-        loop {
-            if let Some(addr) = observed.back(&service)? {
-                if matches!(
-                    timeout(Duration::from_secs(1), TcpStream::connect(addr)).await,
-                    Ok(Ok(_))
-                ) {
-                    break;
-                }
-            }
-            observed.change_or_tick().await;
-        }
+    let (client, observed) = (&api.client, &api.observed);
+    wait_for_dependencies(spec, &api.model, observed, action.is_some()).await?;
+    if spec.lifecycle == ResourceLifecycle::StartupTask {
+        eprintln!("Running startup task '{}'", spec.name);
     }
     let mut env_vars = Vec::with_capacity(spec.env.len());
     for (key, value) in &spec.env {
@@ -380,6 +477,9 @@ async fn launch_one(
             while observed.registered(spec) {
                 observed.change_or_tick().await;
             }
+        }
+        if action.is_some() && !spec.health_checks.is_empty() {
+            observed.reset_health(&spec.name);
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -420,6 +520,9 @@ async fn launch_one(
                 .await?;
         }
     }
+    if action.is_some() {
+        api.controls.recreated(&spec.name);
+    }
     if spec.lifecycle == ResourceLifecycle::StartupTask {
         let result = loop {
             match observed.task_finished(&spec.name) {
@@ -433,22 +536,26 @@ async fn launch_one(
                 eprintln!("Reading {} {source}: {error:#}", spec.name);
             }
         }
-        return result.map(|_| ());
+        result?;
+        observed.mark_completed(&spec.name);
+        return Ok(());
     }
     loop {
         let status = observed.status(spec)?;
-        match status.state.to_ascii_lowercase().as_str() {
-            "running" if status.endpoints.len() == spec.endpoints.len() => return Ok(()),
-            state if terminal(state) => bail!(
+        if ready(spec, &status) {
+            return Ok(());
+        }
+        if terminal(&status.state) {
+            bail!(
                 "{}: {}",
                 status.state,
                 status
                     .message
                     .as_deref()
                     .unwrap_or("resource exited before becoming ready")
-            ),
-            _ => observed.change_or_tick().await,
+            );
         }
+        observed.change_or_tick().await;
     }
 }
 
@@ -518,6 +625,59 @@ fn executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_requires_running_published_endpoints_and_configured_checks() {
+        let mut app = Host::new();
+        app.add_process("db", "database").tcp("sql", 5432);
+        let mut spec = app.model().resources[0].clone();
+        let mut status = Observation::default().status(&spec).unwrap();
+        status.state = "Running".into();
+        assert!(!ready(&spec, &status));
+        status
+            .endpoints
+            .insert("sql".into(), "127.0.0.1:5432".into());
+        assert!(ready(&spec, &status));
+        spec.health_checks.push(crate::HealthCheck::Tcp {
+            endpoint: "sql".into(),
+        });
+        for health in [
+            None,
+            Some(HealthStatus::Checking),
+            Some(HealthStatus::Unhealthy),
+            Some(HealthStatus::Degraded),
+        ] {
+            status.health = health;
+            assert!(!ready(&spec, &status));
+        }
+        status.health = Some(HealthStatus::Healthy);
+        assert!(ready(&spec, &status));
+        status.state = "Stopped".into();
+        assert!(!ready(&spec, &status));
+    }
+
+    #[tokio::test]
+    async fn completion_requires_success_of_every_task_and_is_reusable() {
+        let mut app = Host::new();
+        app.add_process("api", "run")
+            .wait_for_completion("a")
+            .wait_for_completion("b");
+        for name in ["a", "b"] {
+            app.add_process(name, "build").run_to_completion();
+        }
+        app.validate().unwrap();
+        let observed = Observation::default();
+        let api = &app.model().resources[0];
+        let wait = |command| wait_for_dependencies(api, app.model(), &observed, command);
+        observed.mark_completed("b");
+        assert!(futures_util::poll!(Box::pin(wait(false))).is_pending());
+        let diagnostic =
+            startup_timeout(api, app.model(), &observed, Duration::from_secs(3)).to_string();
+        assert!(diagnostic.contains("task 'a'") && !diagnostic.contains("task 'b'"));
+        observed.mark_completed("a");
+        wait(false).await.unwrap();
+        wait(true).await.unwrap();
+    }
 
     #[tokio::test]
     async fn relative_artifact_uses_working_directory_and_keeps_process_configuration() {

@@ -117,6 +117,7 @@ async fn check_cache_controls(
         .lines()
         .find(|line| line.starts_with("api "))
         .context("missing API process")?;
+    ensure!(api_row.ends_with("Healthy"), "{original}");
     for action in ["stop", "start", "restart"] {
         support::checked(
             command(cli, runtime).args([action, "cache", "--run", run]),
@@ -128,8 +129,13 @@ async fn check_cache_controls(
             QUERY_LIMIT,
         )
         .await?;
+        // The API's health may change while Redis is down. Its state, PID
+        // and published address must remain unchanged.
         ensure!(
-            ps.lines().any(|line| line == api_row),
+            ps.lines().any(|line| line
+                .split_whitespace()
+                .take(5)
+                .eq(api_row.split_whitespace().take(5))),
             "API changed after {action}: {ps}"
         );
         if action == "stop" {
@@ -154,7 +160,10 @@ async fn check_cache_controls(
             continue;
         }
         ensure!(
-            running_endpoint(&ps, "cache", "container", "redis=") == Some(redis),
+            running_endpoint(&ps, "cache", "container", "redis=") == Some(redis)
+                && ps
+                    .lines()
+                    .any(|line| line.starts_with("cache ") && line.ends_with("Healthy")),
             "{ps}"
         );
         // The existing API process must still reach the new container through

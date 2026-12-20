@@ -486,6 +486,8 @@ pub fn workload_status(kind: Kind, obj: &Value) -> Result<ResourceStatus> {
             .and_then(|pid| u32::try_from(pid).ok()),
         endpoints: Default::default(),
         message,
+        health: None,
+        health_message: None,
     })
 }
 
