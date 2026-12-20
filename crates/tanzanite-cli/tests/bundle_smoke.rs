@@ -279,7 +279,10 @@ async fn relocated_cli_reuses_bundled_dcp_offline() -> Result<()> {
     };
     build_fixture(&fixture.project).await?;
     let cli = extract_cli(&archive, dir.path())?;
-    let dcp = fixture.run_session(&cli).await?;
+    let dcp = fixture
+        .run_session(&cli)
+        .await
+        .context("initial CLI launch")?;
     ensure!(
         dcp.ends_with(&dcp_name) && dcp.with_file_name("dcptun_c").is_file(),
         "incomplete DCP payload at {}",
@@ -288,8 +291,18 @@ async fn relocated_cli_reuses_bundled_dcp_offline() -> Result<()> {
 
     // Mark the extracted file so cache replacement is detectable even on a
     // filesystem with coarse timestamps. Read back its actual timestamp.
-    File::options()
-        .write(true)
+    // DCP helpers may still be exiting. Never request data-write access to
+    // the running executable just to set its timestamp.
+    let mut options = File::options();
+    #[cfg(unix)]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+        options.access_mode(FILE_WRITE_ATTRIBUTES);
+    }
+    options
         .open(&dcp)?
         .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))?;
     let before = dcp.metadata()?;
@@ -297,7 +310,10 @@ async fn relocated_cli_reuses_bundled_dcp_offline() -> Result<()> {
     fs::create_dir(&moved_dir)?;
     let moved = moved_dir.join(cli.file_name().unwrap());
     fs::rename(cli, &moved)?;
-    let reused = fixture.run_session(&moved).await?;
+    let reused = fixture
+        .run_session(&moved)
+        .await
+        .context("relocated CLI launch")?;
     let after = reused.metadata()?;
     assert_eq!(dcp, reused, "relocated CLI selected a different DCP");
     assert_eq!(

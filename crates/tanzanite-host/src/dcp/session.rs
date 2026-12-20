@@ -102,6 +102,11 @@ impl DcpSession {
         }
 
         tokio::fs::create_dir_all(directory).await?;
+        // Elevated DCP rejects the \\?\C:\... paths returned by canonicalize
+        // when it writes kubeconfig. Keep the private temp directory's drive path.
+        #[cfg(windows)]
+        let directory = std::path::absolute(directory)?;
+        #[cfg(not(windows))]
         let directory = tokio::fs::canonicalize(directory).await?;
         let config_path = directory.join("kubeconfig");
         ensure!(
@@ -152,6 +157,16 @@ impl DcpSession {
                         .await
                         .with_context(|| format!("could not reap DCP after {error:#}"))?;
                 }
+                #[cfg(windows)]
+                let error = match tokio::fs::read_to_string(&diagnostic_log)
+                    .await
+                    .ok()
+                    .as_deref()
+                    .and_then(startup_hint)
+                {
+                    Some(hint) => error.context(hint),
+                    None => error,
+                };
                 return Err(error.context(format!(
                     "DCP startup; diagnostics at {}",
                     diagnostic_log.display()
@@ -236,6 +251,40 @@ impl DcpSession {
         self.stopped = true;
         Ok(())
     }
+}
+
+// Keep DCP log contents and credentials out of the CLI and public CI logs.
+#[cfg(any(windows, test))]
+fn startup_hint(log: &str) -> Option<&'static str> {
+    let log = log.to_ascii_lowercase();
+    [
+        (
+            "unsupported restricted file path",
+            "DCP rejected the session path",
+        ),
+        (
+            "absolute path on a fixed local drive",
+            "DCP requires a local drive path",
+        ),
+        ("invalid security", "DCP rejected the session permissions"),
+        ("access is denied", "DCP was denied access"),
+        (
+            "could not write kubeconfig",
+            "DCP could not write kubeconfig",
+        ),
+        ("address already in use", "DCP could not bind the API port"),
+    ]
+    .into_iter()
+    .find_map(|(pattern, hint)| log.contains(pattern).then_some(hint))
+}
+
+#[test]
+fn startup_hint_only_reports_known_causes() {
+    assert_eq!(
+        startup_hint("could not write kubeconfig: unsupported restricted file path: private-data"),
+        Some("DCP rejected the session path")
+    );
+    assert_eq!(startup_hint("unknown failure: private-data"), None);
 }
 
 async fn connect(child: &mut Child, config_path: &Path) -> Result<DcpClient> {
