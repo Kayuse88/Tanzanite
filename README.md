@@ -248,7 +248,7 @@ Windows cross-compilation also supports the corresponding `*-pc-windows-gnullvm`
 | Trigger | Workflow | What runs |
 | --- | --- | --- |
 | Pull request or push to `main` | [CI](.github/workflows/ci.yml) | Rust formatting, Clippy, workspace tests and Python packaging tests. The dashboard runs its checks, tests and build in parallel. |
-| **Actions → Package and release Tanzanite → Run workflow** | [Package and release](.github/workflows/package.yml) | Workspace and packaging tests, a crates.io dry run, and a Host smoke test for each of the seven CLI archives. Nothing is published. |
+| **Actions → Package and release Tanzanite → Run workflow** | [Package and release](.github/workflows/package.yml) | Release notes preview, workspace and packaging tests, a crates.io dry run, and a Host smoke test for each of the seven CLI archives. Nothing is published. |
 | Push a stable version tag such as `v0.2.1` | [Package and release](.github/workflows/package.yml) | The same package checks, followed by publication to crates.io and GitHub Releases. |
 
 ### One-time setup
@@ -267,6 +267,14 @@ GitHub issues a [job token](https://docs.github.com/en/actions/concepts/security
 | Environment name | `crates-io` |
 
 Crate settings for the [model](https://crates.io/crates/tanzanite/settings), [Host](https://crates.io/crates/tanzanite-host/settings), [CLI](https://crates.io/crates/tanzanite-cli/settings), [Rust](https://crates.io/crates/tanzanite-rust/settings), [JavaScript](https://crates.io/crates/tanzanite-javascript/settings), [Python](https://crates.io/crates/tanzanite-python/settings), [pnpm](https://crates.io/crates/tanzanite-pnpm/settings), [Bun](https://crates.io/crates/tanzanite-bun/settings), [Yarn](https://crates.io/crates/tanzanite-yarn/settings) and [Turbo](https://crates.io/crates/tanzanite-turbo/settings) packages. New crates need a first manual publication before registration.
+
+### Write and preview release notes
+
+Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) for direct commits and PR titles. Write a user-facing summary such as `feat(cli): show resource ports` or `fix(dashboard): keep the selected resource after a refresh`. Run the packaging workflow manually to preview the result in the **Generate release notes** job summary.
+
+- The [release workflow](.github/workflows/package.yml) groups `feat`, `fix`, `perf`, `docs` and `revert` by scope. Unscoped entries appear under **General**. Use `!` or a `BREAKING CHANGE:` footer for **Breaking changes**. A `refactor` appears only when breaking. Other types and plain subjects are omitted.
+- The workflow reads first-parent history since the preceding stable `vMAJOR.MINOR.PATCH` tag, or the full first-parent history for the first release. For a regular merge, keep the conventional PR title in the default merge message. For a squash merge, use it as the commit subject. For a rebase, use conventional commit subjects. Only the first qualifying entry per PR in the rendered order appears.
+- The inline `actions/github-script` step reads Git history directly and looks up merged PRs for qualifying commits. Each entry links to the PR and its author, or to the original commit for direct pushes. No per-release files or extra secrets are required.
 
 ### Release a version
 

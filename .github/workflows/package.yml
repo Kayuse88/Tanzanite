@@ -23,7 +23,7 @@ concurrency:
 jobs:
   verify:
     name: Verify workspace and crates.io packages
-    if: github.event_name != 'push' || !github.event.deleted
+    if: &verify_ref github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -50,9 +50,99 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo publish --workspace --locked --registry crates-io --dry-run
 
+  notes:
+    name: Generate release notes
+    if: *verify_ref
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      body: ${{ steps.generate.outputs.result }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Group changes by scope and link contributors
+        id: generate
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          result-encoding: string
+          script: |
+            const { sha, ref, repo, serverUrl } = context
+            const url = `${serverUrl}/${repo.owner}/${repo.repo}`
+            const git = async (...args) => (await exec.getExecOutput('git', args, { silent: true })).stdout
+            if ((await git('rev-parse', '--verify', `${ref}^{commit}`)).trim() !== sha) {
+              throw new Error(`${ref} no longer points to ${sha}`)
+            }
+
+            // Ignore the current tag, prereleases and tags on merged branches.
+            const tags = await git('log', '--first-parent', '--skip=1', '--decorate-refs=refs/tags/v*',
+              '--format=%(decorate:prefix=,suffix=,separator=%x0a,tag=)', sha)
+            const previous = tags.match(/^v\d+\.\d+\.\d+$/m)?.[0]
+            const range = previous ? `refs/tags/${previous}..${sha}` : sha
+            const log = await git('log', '--first-parent', '--reverse', '--no-show-signature',
+              '-z', '--format=%H%x00%B', range, '--')
+            const fields = log.split('\0')
+
+            const icons = { feat: '✨', fix: '🐛', perf: '⚡', docs: '📚', revert: '↩️' }
+            const header = /^(feat|fix|perf|docs|revert|refactor)(?:\(([^()\s][^()\r\n]*)\))?(!)?: +(\S.*)$/
+            const groups = new Map()
+            for (let i = 0; i + 1 < fields.length; i += 2) {
+              // A regular GitHub merge puts the PR title after a blank line.
+              const message = fields[i + 1].replace(/\r\n/g, '\n').replace(/^Merge pull request #\d+ from [^\n]+\n\n/, '')
+              const subject = message.split('\n', 1)[0].replace(/ \(#\d+\)$/, '')
+              const match = header.exec(subject)
+              if (!match) continue
+              const [, type, scope = 'general', bang, summary] = match
+              const breaking = bang || /^BREAKING[ -]CHANGE: +\S/m.test(message)
+              if (type === 'refactor' && !breaking) continue
+
+              const group = breaking ? '' : scope
+              const prefix = breaking && scope !== 'general' ? `**${scope}** · ` : ''
+              const text = `${breaking ? '⚠️' : icons[type]} ${prefix}${summary.trimEnd()}`
+              if (!groups.has(group)) groups.set(group, [])
+              groups.get(group).push({ id: fields[i], text })
+            }
+
+            // Sort before deduplication so breaking changes win for multi-commit PRs.
+            const seen = new Set()
+            const sections = []
+            for (const scope of [...groups.keys()].sort()) {
+              const lines = []
+              for (const { id, text } of groups.get(scope)) {
+                const pulls = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit,
+                  { ...repo, commit_sha: id, per_page: 100 })
+                const [pr] = pulls.filter(p => p.merged_at).sort((a, b) => a.number - b.number)
+                let link = `[${id.slice(0, 7)}](${url}/commit/${id})`
+                if (pr) {
+                  if (seen.has(pr.number)) continue
+                  seen.add(pr.number)
+                  link = `[#${pr.number}](${pr.html_url})`
+                  if (pr.user) link += ` by [@${pr.user.login}](${pr.user.html_url})`
+                }
+                lines.push(`- ${text} (${link})`)
+              }
+              if (!lines.length) continue
+              const title = !scope ? 'Breaking changes' : scope === 'cli' ? 'CLI' : scope[0].toUpperCase() + scope.slice(1)
+              sections.push(`### ${title}\n\n${lines.join('\n')}`)
+            }
+
+            if (!sections.length) sections.push('No changes were marked for release notes.')
+            if (previous) {
+              const target = ref.startsWith('refs/tags/') ? ref.slice('refs/tags/'.length) : sha
+              sections.push(`[Full changelog](${url}/compare/${previous}...${target})`)
+            }
+            const body = sections.join('\n\n')
+            await core.summary.addRaw(body).write()
+            return body
+
   package:
     name: ${{ matrix.target }}
-    needs: verify
+    needs: [verify, notes]
     strategy:
       fail-fast: false
       matrix:
@@ -191,7 +281,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [bundles, crates]
+    needs: [bundles, crates, notes]
     if: *publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -205,9 +295,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FILES: ${{ needs.bundles.outputs.files }}
+          RELEASE_NOTES: ${{ needs.notes.outputs.body }}
         run: |
           read -ra files <<< "${FILES:?Missing verified release files}"
           for file in "${files[@]}"; do test -s "$file"; done
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "Tanzanite $GITHUB_REF_NAME" \
+            --verify-tag --notes "${RELEASE_NOTES:?Missing release notes}" \
+            --title "Tanzanite $GITHUB_REF_NAME" \
             "${files[@]}"
