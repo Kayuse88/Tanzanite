@@ -4,7 +4,7 @@ use tanzanite_rust::RustAppExt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut host = Host::new();
+    let host = Host::new();
     host.add_rust_app("web", "web/Cargo.toml")
         .listen_tcp("http", "PORT")
         .with_http_health_check("/health");

@@ -10,7 +10,7 @@
 //! use tanzanite_python::{PythonAppExt, PythonProject};
 //!
 //! # fn main() -> anyhow::Result<()> {
-//! let mut app = ResourceBuilder::new();
+//! let app = ResourceBuilder::new();
 //! app.add_python_app("api", "../api", "server.py")?
 //!     .listen_tcp("http", "PORT");
 //! let worker = PythonProject::new("../jobs").interpreter("env/bin/python");
@@ -145,7 +145,7 @@ impl<P: Into<PathBuf>> From<P> for PythonProject {
 pub trait PythonAppExt {
     /// Run a script file. Relative script paths start at the project directory.
     fn add_python_app(
-        &mut self,
+        &self,
         name: impl Into<String>,
         project: impl Into<PythonProject>,
         script: impl AsRef<Path>,
@@ -154,7 +154,7 @@ pub trait PythonAppExt {
     /// Run an importable module with `python -m`. Python resolves the module at
     /// launch, including modules installed in the selected environment.
     fn add_python_module(
-        &mut self,
+        &self,
         name: impl Into<String>,
         project: impl Into<PythonProject>,
         module: impl Into<String>,
@@ -163,7 +163,7 @@ pub trait PythonAppExt {
 
 impl PythonAppExt for ResourceBuilder {
     fn add_python_app(
-        &mut self,
+        &self,
         name: impl Into<String>,
         project: impl Into<PythonProject>,
         script: impl AsRef<Path>,
@@ -184,13 +184,16 @@ impl PythonAppExt for ResourceBuilder {
                 file.display()
             )
         })?;
-        let mut process = self.add_process(name, python);
-        process.cwd(directory).arg("-u").arg("--").arg(argument);
-        Ok(process)
+        Ok(self
+            .add_process(name, python)
+            .cwd(directory)
+            .arg("-u")
+            .arg("--")
+            .arg(argument))
     }
 
     fn add_python_module(
-        &mut self,
+        &self,
         name: impl Into<String>,
         project: impl Into<PythonProject>,
         module: impl Into<String>,
@@ -204,9 +207,12 @@ impl PythonAppExt for ResourceBuilder {
                 && module.split('.').all(|component| !component.is_empty()),
             "expected an absolute Python module name for '{name}', got {module:?}"
         );
-        let mut process = self.add_process(name, python);
-        process.cwd(directory).arg("-u").arg("-m").arg(module);
-        Ok(process)
+        Ok(self
+            .add_process(name, python)
+            .cwd(directory)
+            .arg("-u")
+            .arg("-m")
+            .arg(module))
     }
 }
 
@@ -233,7 +239,7 @@ mod tests {
             .unwrap();
         let script = project.path().join("my server.py");
         fs::write(&script, "").unwrap();
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_python_app("api", project.path(), "my server.py")
             .unwrap()
             .arg("two words")
@@ -264,7 +270,7 @@ mod tests {
         };
         let venv_python = project.path().join(local);
         make_interpreter(&venv_python);
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         let unicode_module = "installed_pkg.\u{c791}\u{c5c5}-worker";
         app.add_python_module("worker", project.path(), unicode_module)
             .unwrap()
@@ -288,7 +294,7 @@ mod tests {
             interpreter.clone(),
             Path::new("custom env").join(SYSTEM_PYTHON),
         ] {
-            let mut app = ResourceBuilder::new();
+            let app = ResourceBuilder::new();
             let config = PythonProject::new(project.path()).interpreter(input);
             app.add_python_module("worker", config, "worker").unwrap();
             let ResourceKindSpec::Process { program, .. } = &app.model().resources[0].kind else {
@@ -296,7 +302,7 @@ mod tests {
             };
             assert_eq!(program, &interpreter);
         }
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         let config = PythonProject::new(project.path()).interpreter("missing");
         assert!(app.add_python_module("bad", config, "worker").is_err());
         assert!(app.model().resources.is_empty());
@@ -306,7 +312,7 @@ mod tests {
     fn present_but_incomplete_venv_does_not_use_path() {
         let project = tempfile::tempdir().unwrap();
         fs::create_dir(project.path().join(".venv")).unwrap();
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         let error = app
             .add_python_module("worker", project.path(), "worker")
             .err()
@@ -323,7 +329,7 @@ mod tests {
 
         let project = tempfile::tempdir().unwrap();
         symlink("absent", project.path().join(".venv")).unwrap();
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         assert!(app
             .add_python_module("worker", project.path(), "worker")
             .is_err());
@@ -343,7 +349,7 @@ mod tests {
     #[test]
     fn invalid_inputs_leave_the_model_unchanged() {
         let project = tempfile::tempdir().unwrap();
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         assert!(app
             .add_python_module(" ", project.path(), "worker")
             .is_err());

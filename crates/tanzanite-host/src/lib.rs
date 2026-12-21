@@ -4,7 +4,7 @@
 //! use tanzanite_host::Host;
 //!
 //! # async fn example() -> anyhow::Result<()> {
-//! let mut host = Host::new();
+//! let host = Host::new();
 //! host.add_process("check", "rustc").arg("--version").run_to_completion();
 //! host.run().await
 //! # }
@@ -19,15 +19,18 @@ mod health;
 mod observe;
 mod runtime;
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::ops::{Deref, DerefMut};
 
 use anyhow::Result;
+use tanzanite::ProcessPreparation;
 pub use tanzanite::{
     AppModel, Container, EndpointRef, EnvValue, HealthCheck, HealthCheckContext, HealthReport,
     HealthStatus, Process, Resource, ResourceBuilder, ResourceRef, ServiceReference,
 };
 
-/// A local runtime for a Tanzanite application.
+/// Declare local resources and their dependencies before building an application.
 ///
 /// Resource methods and integration traits are available directly on the Host
 /// through its [`ResourceBuilder`].
@@ -41,10 +44,43 @@ impl Host {
         Self::default()
     }
 
-    /// Validate the application, prepare its resources, and run a DCP session.
-    pub async fn run(self) -> Result<()> {
+    /// Validate the declarations and transfer ownership to an [`Application`].
+    /// This works without an async runtime. Project builds, address allocation
+    /// and DCP startup are deferred until [`Application::run`].
+    ///
+    /// ```
+    /// use tanzanite_host::Host;
+    ///
+    /// let host = Host::new();
+    /// let api = host.add_process("api", "./api").listen_tcp("http", "PORT");
+    /// host.add_process("web", "./web").with_reference(api).wait_for(api);
+    /// let app = host.build()?;
+    /// assert_eq!(app.model().resources.len(), 2);
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    ///
+    /// Building consumes the Host. Finish configuring all handles first.
+    ///
+    /// ```compile_fail,E0505
+    /// use tanzanite_host::Host;
+    ///
+    /// let host = Host::new();
+    /// let api = host.add_process("api", "./api");
+    /// let app = host.build().unwrap();
+    /// api.listen_tcp("http", "PORT"); // The handle still borrows the consumed Host.
+    /// ```
+    pub fn build(self) -> Result<Application> {
         self.validate()?;
-        runtime::run(self).await
+        let (model, preparations) = self.builder.into_parts();
+        Ok(Application {
+            model,
+            preparations,
+        })
+    }
+
+    /// Build and run the application in one step, equivalent to `host.build()?.run().await`.
+    pub async fn run(self) -> Result<()> {
+        self.build()?.run().await
     }
 }
 
@@ -62,19 +98,77 @@ impl DerefMut for Host {
     }
 }
 
+/// A validated application, ready to run once. Created by [`Host::build`].
+pub struct Application {
+    model: AppModel,
+    preparations: BTreeMap<String, ProcessPreparation>,
+}
+
+impl Application {
+    /// Borrow the validated declarations before runtime defaults and endpoint
+    /// addresses are applied. Unlike [`ResourceBuilder::model`], this does not copy them.
+    pub fn model(&self) -> &AppModel {
+        &self.model
+    }
+
+    /// Prepare the registered projects and run the application in a DCP session.
+    pub async fn run(self) -> Result<()> {
+        runtime::run(self).await
+    }
+}
+
+impl fmt::Debug for Application {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Resource arguments and environment values can contain credentials.
+        f.debug_struct("Application")
+            .field("resource_count", &self.model.resources.len())
+            .field("preparation_count", &self.preparations.len())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use anyhow::bail;
 
+    #[test]
+    fn build_and_inspect_without_running_preparations() {
+        let host = Host::new();
+        let api = host
+            .add_process_with("api", "input.manifest", async {
+                panic!("preparation polled before run")
+            })
+            .listen_tcp("http", "PORT");
+        host.add_process("web", "web")
+            .with_reference(api)
+            .wait_for(api);
+        let app = host.build().unwrap();
+        let [api, web] = &app.model().resources[..] else {
+            panic!("expected API and web")
+        };
+        assert_eq!(web.references[0].resource, api.name);
+        assert_eq!(web.wait_for_ready[0].name, api.name);
+        assert_eq!(api.endpoints[0].name, "http");
+        drop(app);
+    }
+
+    #[test]
+    fn build_rejects_an_unknown_dependency() {
+        let host = Host::new();
+        host.add_process("web", "web").with_reference("missing-api");
+        let error = host.build().unwrap_err().to_string();
+        assert!(error.contains("missing-api"), "{error}");
+    }
+
     #[tokio::test]
     async fn invalid_model_never_polls_preparation() {
-        let mut app = Host::new();
-        app.add_process_with("duplicate", "input.manifest", async {
+        let host = Host::new();
+        host.add_process_with("duplicate", "input.manifest", async {
             panic!("invalid model began preparing an executable")
         });
-        app.add_process("duplicate", "other");
-        assert!(app
+        host.add_process("duplicate", "other");
+        assert!(host
             .run()
             .await
             .unwrap_err()
@@ -84,10 +178,11 @@ mod tests {
 
     #[tokio::test]
     async fn failed_preparation_identifies_resource_and_preserves_cause() {
-        let mut app = Host::new();
-        app.add_process_with("worker", "input.manifest", async {
+        let host = Host::new();
+        host.add_process_with("worker", "input.manifest", async {
             bail!("compiler failed")
         });
+        let app = host.build().unwrap();
         let error = app.run().await.unwrap_err();
         assert!(error.to_string().contains("preparing process 'worker'"));
         assert_eq!(error.root_cause().to_string(), "compiler failed");

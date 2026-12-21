@@ -197,14 +197,14 @@ mod tests {
 
     #[test]
     fn discovery_exposes_provider_names_and_schemes_without_connection_strings() {
-        let mut app = Host::new();
+        let app = Host::new();
         app.add_process("orders", "server")
             .tcp("admin", 8080)
             .with_endpoint_scheme("admin", "http")
             .with_connection_string("private-value");
         app.add_process("api", "api")
             .with_reference_as("orders", "db");
-        app.validate().unwrap();
+        let app = app.build().unwrap();
         let observed = Observation::default();
         let view = |i: usize| {
             serde_json::to_value(ResourceView::new(&app.model().resources[i], &observed).unwrap())
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn resource_dependencies_include_readiness_and_completion() {
-        let mut app = Host::new();
+        let app = Host::new();
         let db = app
             .add_container("db", "postgres")
             .tcp("sql", 5432)
@@ -231,7 +231,7 @@ mod tests {
             .wait_for("db")
             .env("DB_ADDR", db.address())
             .wait_for_completion("migrate");
-        app.validate().unwrap();
+        let app = app.build().unwrap();
         let observed = Observation::default();
         let deps = |i: usize| {
             ResourceView::new(&app.model().resources[i], &observed)
@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn resource_view_preserves_status_and_only_exposes_display_metadata() {
-        let mut app = Host::new();
+        let app = Host::new();
         let cache = app
             .add_container("cache", "redis:7")
             .tcp("redis", 6379)
@@ -265,7 +265,7 @@ mod tests {
             .env("CACHE", cache.address())
             .wait_for_tcp(queue)
             .wait_for_tcp(cache);
-        app.validate().unwrap();
+        let app = app.build().unwrap();
 
         let observed = Observation::default();
         let view =

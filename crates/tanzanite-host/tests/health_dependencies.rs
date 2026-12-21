@@ -28,35 +28,32 @@ async fn wait_for_file(path: &Path) -> Result<()> {
     .with_context(|| format!("timed out waiting for {}", path.display()))
 }
 
-fn process<'a>(host: &'a mut Host, name: &str) -> Result<Resource<'a, Process>> {
-    let mut child = host.add_process(name, env::current_exe()?);
-    child
+fn process<'a>(host: &'a Host, name: &str) -> Result<Resource<'a, Process>> {
+    Ok(host
+        .add_process(name, env::current_exe()?)
         .arg("--ignored")
         .arg("--exact")
         .arg(TEST)
-        .env(ROLE, name);
-    Ok(child)
+        .env(ROLE, name))
 }
 
 async fn run_host() -> Result<()> {
-    let mut host = Host::new();
+    let host = Host::new();
     // Deliberately declare the consumer before either of its prerequisites.
-    process(&mut host, "consumer")?
-        .wait_for_completion("migration")
-        .wait_for("db");
+    let consumer = process(&host, "consumer")?;
     // This explicitly referenced task must not hold up unrelated services.
     // It can finish as soon as the DB has bound its port, before HTTP is healthy.
-    process(&mut host, "prepare")?.run_to_completion();
-    let db = process(&mut host, "db")?
+    let prepare = process(&host, "prepare")?.run_to_completion();
+    let db = process(&host, "db")?
         .listen_tcp("http", "PORT")
         .with_tcp_health_check("http")
-        .with_http_health_check("/health")
-        .endpoint("http");
-    process(&mut host, "migration")?
-        .env("DB_ADDR", db.address())
-        .wait_for(&db)
-        .wait_for_completion("prepare")
+        .with_http_health_check("/health");
+    let migration = process(&host, "migration")?
+        .env("DB_ADDR", db.endpoint("http").address())
+        .wait_for(db)
+        .wait_for_completion(prepare)
         .run_to_completion();
+    consumer.wait_for_completion(migration).wait_for(db);
 
     let result = host.run().await;
     if Path::new("fail").exists() {

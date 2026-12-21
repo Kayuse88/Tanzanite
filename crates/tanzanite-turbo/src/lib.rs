@@ -1,7 +1,8 @@
 //! Register native Turborepo builds and development tasks with a Tanzanite Host.
 //!
-//! Use a finite task for builds that must finish before services start. Register
-//! a persistent task as a process to publish endpoints, attach environment
+//! Standalone builds finish before services start. Use `wait_for_completion`
+//! to gate specific services on a build while unrelated services can start.
+//! Register a persistent task as a process to publish endpoints, attach environment
 //! variables, or observe its logs. Turbo retains its environment filtering and
 //! caching rules. Declare injected variables such as `PORT` in the task's
 //! `passThroughEnv` or `env` in the workspace's Turbo configuration.
@@ -19,10 +20,12 @@
 //! use tanzanite_turbo::{TurboAppExt, TurboWorkspace};
 //!
 //! # fn main() -> anyhow::Result<()> {
-//! let mut app = ResourceBuilder::new();
+//! let app = ResourceBuilder::new();
 //! let workspace = TurboWorkspace::new("../frontend").filter("@example/web");
-//! app.add_turbo_build("assets", workspace.clone(), "build")?;
-//! app.add_turbo_task("web", workspace, "dev")?.listen_tcp("http", "PORT");
+//! let assets = app.add_turbo_build("assets", workspace.clone(), "build")?;
+//! app.add_turbo_task("web", workspace, "dev")?
+//!     .listen_tcp("http", "PORT")
+//!     .wait_for_completion(assets);
 //! # Ok(())
 //! # }
 //! ```
@@ -204,31 +207,33 @@ pub trait TurboAppExt {
     /// Register a persistent service. Extra `Resource::arg` values are passed
     /// through to the task after Turbo's `--` separator.
     fn add_turbo_task(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<TurboWorkspace>,
         task: impl Into<String>,
     ) -> Result<Resource<'_, Process>>;
 
-    /// Run a finite Turbo task once per Host run, before services start.
+    /// Run a finite Turbo task once per Host run. A build with no dependencies
+    /// or explicit dependents runs before services start. Pass the returned
+    /// handle to `wait_for_completion` to select the services that need it.
     fn add_turbo_build(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<TurboWorkspace>,
         task: impl Into<String>,
-    ) -> Result<()>;
+    ) -> Result<Resource<'_, Process>>;
 }
 
 impl TurboAppExt for ResourceBuilder {
     fn add_turbo_task(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<TurboWorkspace>,
         task: impl Into<String>,
     ) -> Result<Resource<'_, Process>> {
         let name = name.into();
         let (program, cwd, args) = workspace.into().command(&name, task.into())?;
-        let mut resource = self.add_process(name, program);
+        let resource = self.add_process(name, program);
         // This exact lowercase spelling is on Turbo's strict-mode passthrough list.
         resource
             .cwd(cwd)
@@ -239,19 +244,18 @@ impl TurboAppExt for ResourceBuilder {
         for arg in args {
             resource.arg(arg);
         }
-        resource.arg("--");
-        Ok(resource)
+        Ok(resource.arg("--"))
     }
 
     fn add_turbo_build(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<TurboWorkspace>,
         task: impl Into<String>,
-    ) -> Result<()> {
-        self.add_turbo_task(name, workspace, task)?
-            .run_to_completion();
-        Ok(())
+    ) -> Result<Resource<'_, Process>> {
+        Ok(self
+            .add_turbo_task(name, workspace, task)?
+            .run_to_completion())
     }
 }
 
@@ -284,7 +288,7 @@ mod tests {
             .executable(&binary)
             .filter("@scope/my-app")
             .filter("...{./apps/has space}");
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_turbo_build("build", workspace.clone(), "build")
             .unwrap();
         app.add_turbo_task("web", workspace, "dev")
@@ -294,7 +298,9 @@ mod tests {
             .arg("one value");
         app.validate().unwrap();
 
-        for (index, spec) in app.model().resources.iter().enumerate() {
+        let model = app.model();
+        assert!(model.is_pre_start_task(&model.resources[0]));
+        for (index, spec) in model.resources.iter().enumerate() {
             let ResourceKindSpec::Process { args, cwd, program } = &spec.kind else {
                 panic!("expected process");
             };
@@ -324,7 +330,28 @@ mod tests {
             }
             assert_eq!(args, &expected);
         }
-        assert_eq!(app.model().resources.len(), 2);
+        assert_eq!(model.resources.len(), 2);
+    }
+
+    #[test]
+    fn build_handle_can_gate_multiple_processes() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("turbo.json"), "{}").unwrap();
+        let app = ResourceBuilder::new();
+        let assets = app.add_turbo_build("assets", dir.path(), "build").unwrap();
+        app.add_turbo_task("web", dir.path(), "dev")
+            .unwrap()
+            .wait_for_completion(assets);
+        app.add_process("preview", "preview")
+            .wait_for_completion(assets);
+        app.validate().unwrap();
+
+        let model = app.model();
+        assert_eq!(model.resources.len(), 3);
+        assert!(!model.is_pre_start_task(&model.resources[0]));
+        for consumer in &model.resources[1..] {
+            assert_eq!(consumer.wait_for_completion, ["assets".into()]);
+        }
     }
 
     #[test]
@@ -333,7 +360,7 @@ mod tests {
         fs::write(dir.path().join("turbo.json"), "{}").unwrap();
         let nested = dir.path().join("packages");
         fs::create_dir(&nested).unwrap();
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         let workspace = TurboWorkspace::new(dir.path()).executable("custom-turbo");
         assert!(app
             .add_turbo_task("web", nested, "dev")

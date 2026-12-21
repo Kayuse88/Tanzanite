@@ -3,7 +3,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{bail, ensure, Context, Result};
 
@@ -18,31 +18,37 @@ pub type ProcessPreparation = Pin<Box<dyn Future<Output = Result<PathBuf>> + Sen
 /// Collects resource declarations and their deferred builds before a Host starts.
 #[derive(Default)]
 pub struct ResourceBuilder {
+    draft: Mutex<AppDraft>,
+}
+
+#[derive(Default)]
+struct AppDraft {
     model: AppModel,
     preparations: BTreeMap<String, ProcessPreparation>,
     // A scheme override can precede the declaration of its endpoint.
-    pending_schemes: BTreeMap<EndpointRef, String>,
+    pending_schemes: BTreeMap<(ResourceId, String), String>,
 }
+
+// Resources are append-only. Existing handles stay valid when the Vec grows.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+struct ResourceId(usize);
 
 impl ResourceBuilder {
     pub fn new() -> Self {
         Self::default()
     }
 
+    fn draft(&self) -> MutexGuard<'_, AppDraft> {
+        self.draft.lock().expect("resource builder lock poisoned")
+    }
+
     /// Register a process that can be launched directly.
     pub fn add_process(
-        &mut self,
+        &self,
         name: impl Into<String>,
         program: impl Into<PathBuf>,
     ) -> Resource<'_, Process> {
-        self.add(
-            name.into(),
-            ResourceKindSpec::Process {
-                program: program.into(),
-                args: Vec::new(),
-                cwd: None,
-            },
-        )
+        self.register_process(name.into(), program.into(), None)
     }
 
     /// Register a process whose executable is prepared at startup by an integration.
@@ -53,19 +59,34 @@ impl ResourceBuilder {
     /// A shutdown request or preparation error drops outstanding futures. A
     /// preparation that starts a child process should arrange to stop it on drop.
     pub fn add_process_with(
-        &mut self,
+        &self,
         name: impl Into<String>,
         program_hint: impl Into<PathBuf>,
         prepare: impl Future<Output = Result<PathBuf>> + Send + 'static,
     ) -> Resource<'_, Process> {
-        let name = name.into();
-        self.preparations.insert(name.clone(), Box::pin(prepare));
-        self.add_process(name, program_hint)
+        self.register_process(name.into(), program_hint.into(), Some(Box::pin(prepare)))
+    }
+
+    fn register_process(
+        &self,
+        name: String,
+        program: PathBuf,
+        prepare: Option<ProcessPreparation>,
+    ) -> Resource<'_, Process> {
+        self.add(
+            name,
+            ResourceKindSpec::Process {
+                program,
+                args: Vec::new(),
+                cwd: None,
+            },
+            prepare,
+        )
     }
 
     #[deprecated(note = "use add_process")]
     pub fn process(
-        &mut self,
+        &self,
         name: impl Into<String>,
         program: impl Into<PathBuf>,
     ) -> Resource<'_, Process> {
@@ -74,7 +95,7 @@ impl ResourceBuilder {
 
     /// Register a container from an image.
     pub fn add_container(
-        &mut self,
+        &self,
         name: impl Into<String>,
         image: impl Into<String>,
     ) -> Resource<'_, Container> {
@@ -83,20 +104,31 @@ impl ResourceBuilder {
             ResourceKindSpec::Container {
                 image: image.into(),
             },
+            None,
         )
     }
 
     #[deprecated(note = "use add_container")]
     pub fn container(
-        &mut self,
+        &self,
         name: impl Into<String>,
         image: impl Into<String>,
     ) -> Resource<'_, Container> {
         self.add_container(name, image)
     }
 
-    fn add<K>(&mut self, name: String, kind: ResourceKindSpec) -> Resource<'_, K> {
-        self.model.resources.push(ResourceSpec {
+    fn add<K>(
+        &self,
+        name: String,
+        kind: ResourceKindSpec,
+        prepare: Option<ProcessPreparation>,
+    ) -> Resource<'_, K> {
+        let mut draft = self.draft();
+        let id = ResourceId(draft.model.resources.len());
+        if let Some(prepare) = prepare {
+            draft.preparations.insert(name.clone(), prepare);
+        }
+        draft.model.resources.push(ResourceSpec {
             name,
             kind,
             lifecycle: ResourceLifecycle::Service,
@@ -110,61 +142,95 @@ impl ResourceBuilder {
             health_checks: Vec::new(),
         });
         Resource {
-            spec: self
-                .model
-                .resources
-                .last_mut()
-                .expect("just pushed a resource"),
+            builder: self,
+            id,
             marker: PhantomData,
-            pending_schemes: &mut self.pending_schemes,
         }
     }
 
-    pub fn model(&self) -> &AppModel {
-        &self.model
+    /// Snapshot the current configuration. Subsequent edits do not change the snapshot.
+    pub fn model(&self) -> AppModel {
+        self.draft().model.clone()
     }
 
     pub fn validate(&self) -> Result<()> {
-        if let Some(endpoint) = self.pending_schemes.keys().next() {
+        let draft = self.draft();
+        if let Some((id, endpoint)) = draft.pending_schemes.keys().next() {
             bail!(
-                "scheme override references unknown endpoint '{}.{}'",
-                endpoint.resource,
-                endpoint.endpoint
+                "scheme override references unknown endpoint '{}.{endpoint}'",
+                draft.model.resources[id.0].name
             );
         }
-        validate(&self.model)
+        validate(&draft.model)
     }
 
     /// Return the model and pending builds. Call [`Self::validate`] before running them.
     pub fn into_parts(self) -> (AppModel, BTreeMap<String, ProcessPreparation>) {
-        (self.model, self.preparations)
+        let draft = self
+            .draft
+            .into_inner()
+            .expect("resource builder lock poisoned");
+        (draft.model, draft.preparations)
     }
 }
 
 pub enum Process {}
 pub enum Container {}
 
+/// A copyable handle to a resource registered with a [`ResourceBuilder`].
+///
+/// Each configuration method updates the same declaration and returns its handle.
+/// Pass handles directly to [`Self::with_reference`], [`Self::wait_for`] or
+/// [`Self::wait_for_completion`]. The handle borrows the builder until its last use.
 pub struct Resource<'a, K> {
+    builder: &'a ResourceBuilder,
+    id: ResourceId,
     marker: PhantomData<K>,
-    spec: &'a mut ResourceSpec,
-    pending_schemes: &'a mut BTreeMap<EndpointRef, String>,
+}
+
+// The resource kind is only a marker and need not implement Copy.
+impl<K> Copy for Resource<'_, K> {}
+
+impl<K> Clone for Resource<'_, K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K> From<Resource<'_, K>> for ResourceRef {
+    fn from(resource: Resource<'_, K>) -> Self {
+        resource.resource_ref()
+    }
+}
+
+impl<K> From<&Resource<'_, K>> for ResourceRef {
+    fn from(resource: &Resource<'_, K>) -> Self {
+        resource.resource_ref()
+    }
+}
+
+impl<K> From<Resource<'_, K>> for ServiceReference {
+    fn from(resource: Resource<'_, K>) -> Self {
+        resource.resource_ref().into()
+    }
+}
+
+impl<K> From<&Resource<'_, K>> for ServiceReference {
+    fn from(resource: &Resource<'_, K>) -> Self {
+        resource.resource_ref().into()
+    }
 }
 
 impl Resource<'_, Process> {
     /// Run once and stop startup on a nonzero exit. Tasks without incoming or
     /// outgoing waits or service references run in order before services start.
     /// Other tasks can run after services become ready, for example to migrate a DB.
-    pub fn run_to_completion(&mut self) -> &mut Self {
-        self.spec.lifecycle = ResourceLifecycle::StartupTask;
-        self
+    pub fn run_to_completion(self) -> Self {
+        self.update(|spec| spec.lifecycle = ResourceLifecycle::StartupTask)
     }
 
     /// Publish a TCP endpoint and inject the chosen backend listening port into the process.
-    pub fn listen_tcp(
-        &mut self,
-        name: impl Into<String>,
-        port_env: impl Into<String>,
-    ) -> &mut Self {
+    pub fn listen_tcp(self, name: impl Into<String>, port_env: impl Into<String>) -> Self {
         self.add_endpoint(
             name.into(),
             EndpointTarget::Dynamic {
@@ -173,73 +239,94 @@ impl Resource<'_, Process> {
         )
     }
 
-    pub fn arg(&mut self, value: impl Into<String>) -> &mut Self {
-        if let ResourceKindSpec::Process { args, .. } = &mut self.spec.kind {
-            args.push(value.into());
-        }
-        self
+    pub fn arg(self, value: impl Into<String>) -> Self {
+        let value = value.into();
+        self.update(|spec| {
+            if let ResourceKindSpec::Process { args, .. } = &mut spec.kind {
+                args.push(value);
+            }
+        })
     }
 
-    pub fn cwd(&mut self, value: impl Into<PathBuf>) -> &mut Self {
-        if let ResourceKindSpec::Process { cwd, .. } = &mut self.spec.kind {
-            *cwd = Some(value.into());
-        }
-        self
+    pub fn cwd(self, value: impl Into<PathBuf>) -> Self {
+        let value = value.into();
+        self.update(|spec| {
+            if let ResourceKindSpec::Process { cwd, .. } = &mut spec.kind {
+                *cwd = Some(value);
+            }
+        })
     }
 }
 
 impl<K> Resource<'_, K> {
-    pub fn tcp(&mut self, name: impl Into<String>, port: u16) -> &mut Self {
+    // Convert arguments before acquiring the lock. A reference to another
+    // resource can read the very same draft while resolving its name.
+    fn update(self, apply: impl FnOnce(&mut ResourceSpec)) -> Self {
+        apply(&mut self.builder.draft().model.resources[self.id.0]);
+        self
+    }
+
+    pub fn tcp(self, name: impl Into<String>, port: u16) -> Self {
         self.add_endpoint(name.into(), EndpointTarget::Fixed(port))
     }
 
-    fn add_endpoint(&mut self, name: String, target: EndpointTarget) -> &mut Self {
-        let endpoint = self.endpoint(&name);
-        self.spec.endpoints.push(EndpointSpec {
-            name,
-            target,
-            scheme: self.pending_schemes.remove(&endpoint),
-        });
+    fn add_endpoint(self, name: String, target: EndpointTarget) -> Self {
+        let mut draft = self.builder.draft();
+        let scheme = draft.pending_schemes.remove(&(self.id, name.clone()));
+        draft.model.resources[self.id.0]
+            .endpoints
+            .push(EndpointSpec {
+                name,
+                target,
+                scheme,
+            });
         self
     }
 
     /// Override the URL scheme for a named endpoint, before or after declaring it.
     /// This only affects URLs. The service must implement the protocol itself.
     pub fn with_endpoint_scheme(
-        &mut self,
+        self,
         endpoint: impl Into<String>,
         scheme: impl Into<String>,
-    ) -> &mut Self {
-        let endpoint = self.endpoint(endpoint);
+    ) -> Self {
+        let endpoint = endpoint.into();
         let scheme = scheme.into();
-        if let Some(spec) = self
-            .spec
+        let mut draft = self.builder.draft();
+        if let Some(spec) = draft.model.resources[self.id.0]
             .endpoints
             .iter_mut()
-            .find(|e| e.name == endpoint.endpoint)
+            .find(|e| e.name == endpoint)
         {
             spec.scheme = Some(scheme);
         } else {
-            self.pending_schemes.insert(endpoint, scheme);
+            draft.pending_schemes.insert((self.id, endpoint), scheme);
         }
         self
     }
 
     pub fn endpoint(&self, name: impl Into<String>) -> EndpointRef {
         EndpointRef {
-            resource: self.spec.name.clone(),
+            resource: self.resource_ref().name,
             endpoint: name.into(),
         }
     }
 
-    /// Capture a reference for another resource to import or wait on.
+    /// Capture an owned reference when the name needs to outlive the builder.
+    /// For references and waits within the same builder, pass this handle directly.
     pub fn resource_ref(&self) -> ResourceRef {
-        self.spec.name.clone().into()
+        self.builder.draft().model.resources[self.id.0]
+            .name
+            .clone()
+            .into()
     }
 
-    pub fn env(&mut self, name: impl Into<String>, value: impl Into<EnvValue>) -> &mut Self {
-        self.spec.env.insert(name.into(), value.into());
-        self
+    pub fn env(self, name: impl Into<String>, value: impl Into<EnvValue>) -> Self {
+        let name = name.into();
+        let value = value.into();
+        self.update(|spec| {
+            spec.env.insert(name, value);
+        })
     }
 
     /// Import the service's connection string or all its endpoint URLs. Pass an
@@ -249,31 +336,32 @@ impl<K> Resource<'_, K> {
     /// ```
     /// use tanzanite::ResourceBuilder;
     ///
-    /// let mut app = ResourceBuilder::new();
+    /// let app = ResourceBuilder::new();
     /// let api = app.add_process("catalog-api", "server")
-    ///     .listen_tcp("http", "PORT").resource_ref();
-    /// app.add_container("frontend", "web").with_reference(&api).wait_for(&api);
+    ///     .listen_tcp("http", "PORT");
+    /// app.add_container("frontend", "web").with_reference(api).wait_for(api);
     /// app.validate()?;
     /// let model = app.model();
     /// let vars = model.reference_env(&model.resources[1])?;
     /// assert!(vars.contains_key("services__catalog-api__http__0"));
     /// # Ok::<(), anyhow::Error>(())
     /// ```
-    pub fn with_reference(&mut self, target: impl Into<ServiceReference>) -> &mut Self {
+    pub fn with_reference(self, target: impl Into<ServiceReference>) -> Self {
         let reference = target.into();
-        if !self.spec.references.contains(&reference) {
-            self.spec.references.push(reference);
-        }
-        self
+        self.update(|spec| {
+            if !spec.references.contains(&reference) {
+                spec.references.push(reference);
+            }
+        })
     }
 
     /// Import a reference under an alias instead of the provider name.
     /// Use ASCII letters and digits with optional single `-` or `_` separators.
     pub fn with_reference_as(
-        &mut self,
+        self,
         target: impl Into<ServiceReference>,
         alias: impl Into<String>,
-    ) -> &mut Self {
+    ) -> Self {
         let mut reference = target.into();
         reference.alias = Some(alias.into());
         self.with_reference(reference)
@@ -285,34 +373,33 @@ impl<K> Resource<'_, K> {
     /// ```
     /// use tanzanite::ResourceBuilder;
     ///
-    /// let mut app = ResourceBuilder::new();
-    /// let mut db = app.add_container("db", "postgres:17");
+    /// let app = ResourceBuilder::new();
+    /// let db = app.add_container("db", "postgres:17");
     /// let sql = db.tcp("sql", 5432).with_endpoint_scheme("sql", "postgres").endpoint("sql");
     /// db.with_connection_string(sql.url());
     /// app.add_process("migrate", "migrate")
-    ///     .run_to_completion().with_reference_as("db", "orders");
+    ///     .run_to_completion().with_reference_as(db, "orders");
     /// app.validate()?;
     /// let model = app.model();
     /// let vars = model.reference_env(&model.resources[1])?;
     /// assert_eq!(vars["ConnectionStrings__orders"], sql.url());
     /// # Ok::<(), anyhow::Error>(())
     /// ```
-    pub fn with_connection_string(&mut self, value: impl Into<EnvValue>) -> &mut Self {
-        self.spec.connection_string = Some(value.into());
-        self
+    pub fn with_connection_string(self, value: impl Into<EnvValue>) -> Self {
+        let value = value.into();
+        self.update(|spec| spec.connection_string = Some(value))
     }
 
     /// Wait for a specific backend port to accept TCP connections.
-    pub fn wait_for_tcp(&mut self, endpoint: EndpointRef) -> &mut Self {
-        self.spec.wait_for.push(endpoint);
-        self
+    pub fn wait_for_tcp(self, endpoint: EndpointRef) -> Self {
+        self.update(|spec| spec.wait_for.push(endpoint))
     }
 
     /// Wait for a service to be running and its configured health checks to pass.
     /// Passing an endpoint reference selects its owning service.
-    pub fn wait_for(&mut self, service: impl Into<ResourceRef>) -> &mut Self {
-        self.spec.wait_for_ready.push(service.into());
-        self
+    pub fn wait_for(self, service: impl Into<ResourceRef>) -> Self {
+        let service = service.into();
+        self.update(|spec| spec.wait_for_ready.push(service))
     }
 
     /// Wait until a process marked with [`Resource::run_to_completion`] exits successfully.
@@ -320,67 +407,67 @@ impl<K> Resource<'_, K> {
     /// ```
     /// use tanzanite::ResourceBuilder;
     ///
-    /// let mut app = ResourceBuilder::new();
+    /// let app = ResourceBuilder::new();
     /// let db = app.add_process("db", "database")
-    ///     .tcp("sql", 5432).with_tcp_health_check("sql").endpoint("sql");
+    ///     .tcp("sql", 5432).with_tcp_health_check("sql");
     /// let migrate = app.add_process("migrate", "migrate")
-    ///     .env("DB_ADDR", db.address()).wait_for(&db)
-    ///     .run_to_completion().resource_ref();
+    ///     .env("DB_ADDR", db.endpoint("sql").address()).wait_for(db)
+    ///     .run_to_completion();
     /// app.add_process("api", "api").wait_for_completion(migrate);
     /// app.validate()?;
     /// # Ok::<(), anyhow::Error>(())
     /// ```
-    pub fn wait_for_completion(&mut self, task: impl Into<ResourceRef>) -> &mut Self {
-        self.spec.wait_for_completion.push(task.into());
-        self
+    pub fn wait_for_completion(self, task: impl Into<ResourceRef>) -> Self {
+        let task = task.into();
+        self.update(|spec| spec.wait_for_completion.push(task))
     }
 
     /// Check an HTTP path on the endpoint named `http` or the service's only endpoint.
-    pub fn with_http_health_check(&mut self, path: impl Into<String>) -> &mut Self {
-        self.spec.health_checks.push(HealthCheck::Http {
+    pub fn with_http_health_check(self, path: impl Into<String>) -> Self {
+        self.add_health_check(HealthCheck::Http {
             endpoint: None,
             path: path.into(),
-        });
-        self
+        })
     }
 
     /// Check an HTTP path on a specific endpoint of this service.
     pub fn with_http_health_check_on(
-        &mut self,
+        self,
         endpoint: impl Into<String>,
         path: impl Into<String>,
-    ) -> &mut Self {
-        self.spec.health_checks.push(HealthCheck::Http {
+    ) -> Self {
+        self.add_health_check(HealthCheck::Http {
             endpoint: Some(endpoint.into()),
             path: path.into(),
-        });
-        self
+        })
     }
 
     /// Check that the service accepts connections on the named TCP endpoint.
-    pub fn with_tcp_health_check(&mut self, endpoint: impl Into<String>) -> &mut Self {
-        self.spec.health_checks.push(HealthCheck::Tcp {
+    pub fn with_tcp_health_check(self, endpoint: impl Into<String>) -> Self {
+        self.add_health_check(HealthCheck::Tcp {
             endpoint: endpoint.into(),
-        });
-        self
+        })
     }
 
     /// Register an asynchronous service check returning a [`HealthReport`] or
     /// [`crate::HealthStatus`]. The Host supplies current backend addresses on each call.
-    pub fn with_health_check<F, Fut>(&mut self, name: impl Into<String>, check: F) -> &mut Self
+    pub fn with_health_check<F, Fut>(self, name: impl Into<String>, check: F) -> Self
     where
         F: Fn(HealthCheckContext) -> Fut + Send + Sync + 'static,
         Fut: Future + Send + 'static,
         Fut::Output: Into<HealthReport>,
     {
-        self.spec.health_checks.push(HealthCheck::Custom {
+        self.add_health_check(HealthCheck::Custom {
             name: name.into(),
             check: Arc::new(move |ctx| {
                 let result = check(ctx);
                 Box::pin(async move { result.await.into() })
             }),
-        });
-        self
+        })
+    }
+
+    fn add_health_check(self, check: HealthCheck) -> Self {
+        self.update(|spec| spec.health_checks.push(check))
     }
 }
 
@@ -578,8 +665,74 @@ mod tests {
     }
 
     #[test]
+    fn copied_handles_edit_one_declaration_after_the_model_grows() {
+        let app = ResourceBuilder::new();
+        let api = app
+            .add_process("api", "server")
+            .with_endpoint_scheme("admin", "https");
+        let same_api = api;
+        let before = app.model();
+
+        for index in 0..32 {
+            app.add_process(format!("worker-{index}"), "worker")
+                .with_reference(api)
+                .wait_for(api);
+        }
+        same_api.listen_tcp("admin", "PORT");
+        api.with_tcp_health_check("admin");
+        app.validate().unwrap();
+
+        assert_eq!(before.resources.len(), 1);
+        assert!(before.resources[0].endpoints.is_empty());
+        let (model, _) = app.into_parts();
+        assert_eq!(model.resources.len(), 33);
+        assert_eq!(model.resources[0].endpoints[0].scheme(), "https");
+        assert_eq!(model.resources[0].health_checks.len(), 1);
+        for worker in &model.resources[1..] {
+            assert_eq!(worker.references, [ServiceReference::from("api")]);
+            assert_eq!(worker.wait_for_ready, [ResourceRef::from("api")]);
+            assert_eq!(
+                model.reference_env(worker).unwrap()["services__api__admin__0"],
+                endpoint("api", "admin").url()
+            );
+        }
+    }
+
+    #[test]
+    fn borrowed_handles_and_owned_names_remain_interchangeable() {
+        let app = ResourceBuilder::new();
+        let db = app.add_container("db", "postgres").tcp("sql", 5432);
+        let borrowed = &db;
+        let owned = db.resource_ref();
+        let migration = app
+            .add_process("migration", "migrate")
+            .with_reference(borrowed)
+            .with_reference(&owned)
+            .wait_for(borrowed)
+            .run_to_completion();
+        app.add_process("api", "api")
+            .with_reference_as(db, "store")
+            .wait_for_completion(migration);
+        app.validate().unwrap();
+        let model = app.model();
+        assert_eq!(
+            model.resources[1].references,
+            [ServiceReference::from("db")]
+        );
+        assert_eq!(model.resources[1].wait_for_ready, [owned]);
+        assert_eq!(
+            model.resources[2].wait_for_completion,
+            [migration.resource_ref()]
+        );
+        assert_eq!(
+            model.reference_env(&model.resources[2]).unwrap()["services__store__sql__0"],
+            db.endpoint("sql").url()
+        );
+    }
+
+    #[test]
     fn address_references_do_not_impose_startup_order() {
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_process("first", "a")
             .tcp("web", 4000)
             .env("OTHER", endpoint("second", "web").address());
@@ -592,25 +745,24 @@ mod tests {
 
     #[test]
     fn startup_tasks_support_arguments_and_literal_environment() {
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_process("assets", "builder")
             .arg("build")
             .env("PROFILE", "local")
             .run_to_completion();
         app.validate().unwrap();
-        assert_eq!(
-            app.model().resources[0].lifecycle,
-            ResourceLifecycle::StartupTask
-        );
-        assert!(app.model().is_pre_start_task(&app.model().resources[0]));
+        let model = app.model();
+        assert_eq!(model.resources[0].lifecycle, ResourceLifecycle::StartupTask);
+        assert!(model.is_pre_start_task(&model.resources[0]));
         app.add_process("web", "web").wait_for_completion("assets");
         app.validate().unwrap();
-        assert!(!app.model().is_pre_start_task(&app.model().resources[0]));
+        let updated = app.model();
+        assert!(!updated.is_pre_start_task(&updated.resources[0]));
     }
 
     #[test]
     fn tasks_can_reference_services_and_gate_other_tasks_and_services() {
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         let db = app
             .add_container("db", "postgres")
             .tcp("sql", 5432)
@@ -629,8 +781,9 @@ mod tests {
             .wait_for(db)
             .wait_for_completion("seed");
         app.validate().unwrap();
-        let resources = &app.model().resources;
-        assert!(resources.iter().all(|r| !app.model().is_pre_start_task(r)));
+        let model = app.model();
+        let resources = &model.resources;
+        assert!(resources.iter().all(|r| !model.is_pre_start_task(r)));
         assert_eq!(resources[1].wait_for_ready, vec![ResourceRef::from("db")]);
         assert_eq!(resources[2].wait_for_completion, vec![migrate]);
         assert_eq!(
@@ -641,7 +794,7 @@ mod tests {
 
     #[test]
     fn a_task_that_needs_only_an_address_or_tcp_still_waits_for_service_setup() {
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         let api = app
             .add_process("api", "server")
             .listen_tcp("http", "PORT")
@@ -653,18 +806,15 @@ mod tests {
             .wait_for_tcp(api)
             .run_to_completion();
         app.validate().unwrap();
-        assert!(app
-            .model()
-            .resources
-            .iter()
-            .all(|r| !app.model().is_pre_start_task(r)));
+        let model = app.model();
+        assert!(model.resources.iter().all(|r| !model.is_pre_start_task(r)));
     }
 
     #[test]
     fn startup_tasks_cannot_publish_endpoints_or_have_health_checks() {
         for case in ["port", "check"] {
-            let mut app = ResourceBuilder::new();
-            let mut task = app.add_process("build", "builder");
+            let app = ResourceBuilder::new();
+            let task = app.add_process("build", "builder");
             task.run_to_completion();
             match case {
                 "port" => task.listen_tcp("http", "PORT"),
@@ -686,10 +836,10 @@ mod tests {
             (false, "build", "requires a service"),
             (true, "server", "requires a startup task"),
         ] {
-            let mut app = ResourceBuilder::new();
+            let app = ResourceBuilder::new();
             app.add_process("build", "build").run_to_completion();
             app.add_process("server", "server");
-            let mut client = app.add_process("client", "client");
+            let client = app.add_process("client", "client");
             if completion {
                 client.wait_for_completion(target.to_owned());
             } else {
@@ -702,7 +852,7 @@ mod tests {
 
     #[test]
     fn detects_cycles_across_tcp_readiness_and_task_completion() {
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         let db = app
             .add_process("db", "database")
             .tcp("sql", 5432)
@@ -711,8 +861,7 @@ mod tests {
         let migration = app
             .add_process("migration", "migrate")
             .run_to_completion()
-            .wait_for_tcp(db)
-            .resource_ref();
+            .wait_for_tcp(db);
         app.add_process("api", "server")
             .wait_for_completion(migration);
         let error = app.validate().unwrap_err().to_string();
@@ -724,7 +873,7 @@ mod tests {
 
     #[test]
     fn rejects_wait_cycles_before_start() {
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_process("first", "a")
             .tcp("web", 4000)
             .wait_for_tcp(endpoint("second", "web"));
@@ -736,7 +885,7 @@ mod tests {
 
     #[test]
     fn rejects_colliding_names_and_unresolved_endpoints() {
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_process("foo", "a").tcp("bar-http", 4000);
         app.add_process("foo-bar", "b").tcp("http", 4001);
         assert!(app
@@ -744,7 +893,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("foo-bar-http"));
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_process("foo", "a")
             .wait_for_tcp(endpoint("foo", "missing"));
         assert!(app
@@ -756,12 +905,12 @@ mod tests {
 
     #[test]
     fn validates_dynamic_listening_ports() {
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_process("api", "server")
             .listen_tcp("http", "HTTP_PORT");
         app.validate().unwrap();
 
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_process("api", "server")
             .listen_tcp("http", "PORT")
             .env("PORT", "9000");
@@ -771,7 +920,7 @@ mod tests {
             .to_string()
             .contains("already assigned"));
 
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_process("api", "server")
             .listen_tcp("http", "PORT")
             .listen_tcp("admin", "PORT");
@@ -781,7 +930,7 @@ mod tests {
             .to_string()
             .contains("already assigned"));
 
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_process("api", "server")
             .listen_tcp("http", "BAD-NAME");
         assert!(app
@@ -793,7 +942,7 @@ mod tests {
 
     #[test]
     fn containers_accept_endpoint_values_for_host_services() {
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         let addr = app
             .add_process("host", "a")
             .tcp("http", 4000)

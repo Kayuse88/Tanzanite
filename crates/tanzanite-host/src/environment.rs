@@ -114,11 +114,11 @@ mod tests {
 
     #[test]
     fn disabled_dashboard_keeps_session_data_and_respects_resource_settings() {
-        let mut app = Host::new();
+        let app = Host::new();
         app.add_process("web", "web")
             .env("TANZANITE_RESOURCE_NAME", "custom")
             .listen_tcp("http", "TANZANITE_WORKSPACE");
-        let mut model = app.model().clone();
+        let mut model = app.model();
         configure(&mut model, None, |_| false);
         let vars = &model.resources[0].env;
         assert!(
@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn process_defaults_preserve_configured_exporters_and_port_variables() {
-        let mut app = Host::new();
+        let app = Host::new();
         app.add_process("web", "web");
         app.add_process("worker", "worker")
             .env("OTEL_SERVICE_NAME", "jobs")
@@ -142,7 +142,7 @@ mod tests {
         app.add_process("port", "test")
             .listen_tcp("http", "OTEL_SERVICE_NAME");
         app.add_container("cache", "redis");
-        let mut model = app.model().clone();
+        let mut model = app.model();
         configure(&mut model, Some(ORIGIN), |_| false);
         fn literal(value: &EnvValue) -> &str {
             match value {
@@ -170,7 +170,7 @@ mod tests {
         assert!(!model.resources[3].env.contains_key("OTEL_SERVICE_NAME"));
         assert!(model.resources[4].env.is_empty());
 
-        let mut inherited = app.model().clone();
+        let mut inherited = app.model();
         configure(&mut inherited, Some(ORIGIN), |key| {
             key != "OTEL_EXPORTER_OTLP_PROTOCOL"
         });

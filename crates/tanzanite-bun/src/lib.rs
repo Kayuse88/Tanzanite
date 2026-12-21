@@ -4,7 +4,7 @@
 //! use tanzanite::ResourceBuilder;
 //! use tanzanite_bun::{BunAppExt, BunWorkspace};
 //!
-//! let mut app = ResourceBuilder::new();
+//! let app = ResourceBuilder::new();
 //! let web = BunWorkspace::new("../workspace").filter("@acme/web");
 //! app.add_bun_script("web", web, "dev")?.listen_tcp("http", "PORT");
 //! app.add_bun_exec("lint", "../workspace/packages/web", "eslint")?
@@ -51,7 +51,7 @@ impl BunWorkspace {
 
     fn process<'a>(
         &self,
-        builder: &'a mut ResourceBuilder,
+        builder: &'a ResourceBuilder,
         name: String,
         target: &str,
     ) -> Result<Resource<'a, Process>> {
@@ -101,9 +101,7 @@ impl BunWorkspace {
                 executable.display()
             ),
         };
-        let mut process = builder.add_process(name, executable);
-        process.cwd(root);
-        Ok(process)
+        Ok(builder.add_process(name, executable).cwd(root))
     }
 }
 
@@ -118,7 +116,7 @@ pub trait BunAppExt {
     /// Run a script with `bun run` in the package directory or in the workspaces
     /// selected by `filter`. Append script arguments with `.arg()`.
     fn add_bun_script(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<BunWorkspace>,
         script: impl Into<String>,
@@ -127,7 +125,7 @@ pub trait BunAppExt {
     /// Run an installed binary with `bun x --no-install`. Select the package
     /// by its directory and append command arguments with `.arg()`.
     fn add_bun_exec(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<BunWorkspace>,
         command: impl Into<String>,
@@ -136,7 +134,7 @@ pub trait BunAppExt {
 
 impl BunAppExt for ResourceBuilder {
     fn add_bun_script(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<BunWorkspace>,
         script: impl Into<String>,
@@ -151,20 +149,21 @@ impl BunAppExt for ResourceBuilder {
                 "Bun filter for '{name}' contains a NUL character"
             );
         }
-        let mut process = workspace.process(self, name, &script)?;
-        process.arg("run").arg("--no-install");
+        let process = workspace
+            .process(self, name, &script)?
+            .arg("run")
+            .arg("--no-install");
         for selector in workspace.filters {
             process.arg(format!("--filter={selector}"));
         }
         if script.starts_with('-') {
             process.arg("--");
         }
-        process.arg(script);
-        Ok(process)
+        Ok(process.arg(script))
     }
 
     fn add_bun_exec(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<BunWorkspace>,
         command: impl Into<String>,
@@ -180,9 +179,11 @@ impl BunAppExt for ResourceBuilder {
             !command.starts_with('-'),
             "bun x command for '{name}' cannot start with '-'"
         );
-        let mut process = workspace.process(self, name, &command)?;
-        process.arg("x").arg("--no-install").arg(command);
-        Ok(process)
+        Ok(workspace
+            .process(self, name, &command)?
+            .arg("x")
+            .arg("--no-install")
+            .arg(command))
     }
 }
 
@@ -204,7 +205,7 @@ mod tests {
     #[test]
     fn script_registers_a_process_with_literal_filters_and_arguments() {
         let root = package();
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         let packages = BunWorkspace::new(root.path())
             .filter("@acme/*")
             .filter("!./old api");
@@ -242,7 +243,7 @@ mod tests {
     #[test]
     fn exec_runs_an_installed_binary_in_the_package_directory() {
         let root = package();
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         let project = BunWorkspace::new(root.path()).executable("tools/custom bun.exe");
         app.add_bun_exec("lint", project, "eslint")
             .unwrap()
@@ -260,7 +261,7 @@ mod tests {
     #[test]
     fn rejects_invalid_inputs_before_registering_a_process() {
         let root = package();
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         let workspace = BunWorkspace::new(root.path());
         assert!(app
             .add_bun_exec("worker", workspace.clone().filter("api"), "tool")

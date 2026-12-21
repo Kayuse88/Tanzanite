@@ -145,8 +145,8 @@ mod tests {
 
     #[tokio::test]
     async fn containers_receive_internal_ports_and_only_the_referenced_host_tunnel() {
-        let mut host = Host::new();
-        let mut db = host.add_container("cache", "redis:7");
+        let host = Host::new();
+        let db = host.add_container("cache", "redis:7");
         let redis = db
             .tcp("redis", 6379)
             .with_endpoint_scheme("redis", "redis")
@@ -158,13 +158,13 @@ mod tests {
             .with_endpoint_scheme("admin", "https")
             .endpoint("admin");
         host.add_container("client", "client")
-            .with_reference_as("cache", "store")
+            .with_reference_as(db, "store")
             .with_reference(&api)
             .env("API_HOST", api.host())
             .env("API_PORT", api.port())
             .env("DB_ADDR", redis.address());
-        host.validate().unwrap();
-        let model = host.model();
+        let app = host.build().unwrap();
+        let model = app.model();
         let mut client = model.resources[2].clone();
         client.env.extend(model.reference_env(&client).unwrap());
         let discovery = Discovery {

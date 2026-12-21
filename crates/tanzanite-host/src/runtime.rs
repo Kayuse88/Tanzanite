@@ -22,10 +22,10 @@ use crate::control::{router, Action, Api, Controls, Registration};
 use crate::dashboard::Dashboard;
 use crate::discovery::Discovery;
 use crate::observe::{kind, terminal, Observation};
-use crate::Host;
+use crate::Application;
 use tanzanite::service_name;
 
-pub(crate) async fn run(app: Host) -> Result<()> {
+pub(crate) async fn run(app: Application) -> Result<()> {
     let run_id = match env::var("TANZANITE_RUN_ID") {
         Ok(id) => Uuid::parse_str(&id).context("invalid TANZANITE_RUN_ID")?,
         Err(_) => Uuid::new_v4(),
@@ -166,8 +166,11 @@ pub(crate) async fn run(app: Host) -> Result<()> {
     execution
 }
 
-async fn prepare(host: Host, current: &Path) -> Result<AppModel> {
-    let (mut model, mut preparations) = host.builder.into_parts();
+async fn prepare(app: Application, current: &Path) -> Result<AppModel> {
+    let Application {
+        mut model,
+        mut preparations,
+    } = app;
     // Expand before adding Host defaults. Keep endpoint values symbolic until
     // DCP allocates addresses for the consumer's network.
     for index in 0..model.resources.len() {
@@ -633,12 +636,13 @@ fn executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Host;
 
     #[test]
     fn readiness_requires_running_published_endpoints_and_configured_checks() {
-        let mut app = Host::new();
+        let app = Host::new();
         app.add_process("db", "database").tcp("sql", 5432);
-        let mut spec = app.model().resources[0].clone();
+        let mut spec = app.model().resources.remove(0);
         let mut status = Observation::default().status(&spec).unwrap();
         status.state = "Running".into();
         assert!(!ready(&spec, &status));
@@ -666,14 +670,14 @@ mod tests {
 
     #[tokio::test]
     async fn completion_requires_success_of_every_task_and_is_reusable() {
-        let mut app = Host::new();
+        let app = Host::new();
         app.add_process("api", "run")
             .wait_for_completion("a")
             .wait_for_completion("b");
         for name in ["a", "b"] {
             app.add_process(name, "build").run_to_completion();
         }
-        app.validate().unwrap();
+        let app = app.build().unwrap();
         let observed = Observation::default();
         let api = &app.model().resources[0];
         let wait = |command| wait_for_dependencies(api, app.model(), &observed, command);
@@ -691,12 +695,12 @@ mod tests {
     async fn relative_artifact_uses_working_directory_and_keeps_process_configuration() {
         let executable = std::env::current_exe().unwrap();
         let file = PathBuf::from(executable.file_name().unwrap());
-        let mut app = Host::new();
+        let app = Host::new();
         app.add_process_with("web", "input.manifest", async move { Ok(file) })
             .cwd(executable.parent().unwrap())
             .arg("--serve")
             .listen_tcp("http", "PORT");
-        let model = prepare(app, &std::env::current_dir().unwrap())
+        let model = prepare(app.build().unwrap(), &std::env::current_dir().unwrap())
             .await
             .unwrap();
         let spec = &model.resources[0];

@@ -51,10 +51,11 @@ async fn direct_host_supplies_process_environment() -> Result<()> {
             fs::write("overrides", b"")?;
         }
         Ok("host") => {
-            let mut host = Host::new();
+            let host = Host::new();
             for name in ["defaults", "overrides"] {
-                let mut task = host.add_process(name, env::current_exe()?);
-                task.arg("--ignored")
+                let task = host
+                    .add_process(name, env::current_exe()?)
+                    .arg("--ignored")
                     .arg("--exact")
                     .arg(TEST)
                     .env(ROLE, name)

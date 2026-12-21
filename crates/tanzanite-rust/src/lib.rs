@@ -45,16 +45,19 @@ pub trait RustAppExt {
     /// Build the selected binary at Host startup and run it as a process.
     /// The process's working directory defaults to the manifest's directory.
     ///
-    /// ```no_run
+    /// ```
     /// use tanzanite::ResourceBuilder;
     /// use tanzanite_rust::{RustApp, RustAppExt};
     ///
-    /// let mut app = ResourceBuilder::new();
-    /// app.add_rust_app("api", "../api/Cargo.toml").listen_tcp("http", "PORT");
-    /// app.add_rust_app("jobs", RustApp::new("../Cargo.toml").package("backend").bin("worker"));
+    /// let app = ResourceBuilder::new();
+    /// let api = app.add_rust_app("api", "../api/Cargo.toml").listen_tcp("http", "PORT");
+    /// app.add_rust_app("jobs", RustApp::new("../Cargo.toml").package("backend").bin("worker"))
+    ///     .with_reference(api)
+    ///     .wait_for(api);
+    /// app.validate().unwrap();
     /// ```
     fn add_rust_app(
-        &mut self,
+        &self,
         name: impl Into<String>,
         app: impl Into<RustApp>,
     ) -> Resource<'_, Process>;
@@ -62,13 +65,13 @@ pub trait RustAppExt {
 
 impl RustAppExt for ResourceBuilder {
     fn add_rust_app(
-        &mut self,
+        &self,
         name: impl Into<String>,
         app: impl Into<RustApp>,
     ) -> Resource<'_, Process> {
         let app = app.into();
         let directory = app.manifest.parent().map(|path| path.to_owned());
-        let mut resource = self.add_process_with(name, app.manifest.clone(), async move {
+        let resource = self.add_process_with(name, app.manifest.clone(), async move {
             tanzanite::cargo::build_binary(
                 &tanzanite::host_path(&app.manifest)?,
                 app.package.as_deref(),

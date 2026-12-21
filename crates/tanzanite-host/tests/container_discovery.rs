@@ -17,7 +17,7 @@ const TEST: &str = "container_resolves_container_and_host_endpoints";
 const ROLE: &str = "TANZANITE_DISCOVERY_TEST_ROLE";
 
 async fn run_host() -> Result<()> {
-    let mut host = Host::new();
+    let host = Host::new();
     let cache = host
         .add_container("cache", "redis:7")
         .tcp("redis", 6379)

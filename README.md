@@ -100,23 +100,38 @@ use tanzanite_rust::RustAppExt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut host = Host::new();
-    let mut cache = host.add_container("cache", "redis:7");
-    let redis = cache
+    let host = Host::new();
+    let cache = host
+        .add_container("cache", "redis:7")
         .tcp("redis", 6379)
-        .with_tcp_health_check("redis")
-        .endpoint("redis");
-    let cache = cache.with_connection_string(redis.address()).resource_ref();
+        .with_tcp_health_check("redis");
+    cache.with_connection_string(cache.endpoint("redis").address());
+
     host.add_rust_app("api", "../api/Cargo.toml")
         .listen_tcp("http", "PORT")
-        .with_reference(&cache)
+        .with_reference(cache)
         .wait_for(cache)
         .with_http_health_check("/ping");
-    host.run().await
+
+    host.build()?.run().await
 }
 ```
 
 With Docker or Podman running, launch this example using `tanzanite run --manifest-path examples/redis-api/host/Cargo.toml` from the repository root. Run `tanzanite ps` to find the API's `http` address. A request to `/ping` at that address returns `PONG` from Redis. [Redis API example](examples/redis-api)
+
+`add_process()` and `add_container()` return copyable resource handles. You can keep several handles, configure them in any order and pass the same handle to multiple consumers. Both `with_reference(cache)` and `wait_for(cache)` above refer to a single container.
+
+### Build and run
+
+Use `host.run().await` as a shortcut for `host.build()?.run().await`. To inspect the validated model before starting services, split the last line of the example into two steps.
+
+```rust
+let app = host.build()?;
+assert_eq!(app.model().resources.len(), 2);
+app.run().await
+```
+
+`build()` consumes the Host, validates the declarations and returns an `Application`. Its `model()` method borrows the finalized declarations. During configuration, `host.model()` returns an owned snapshot that stays unchanged as you add resources. Compiling registered Cargo projects, opening the dashboard and starting DCP all wait until `run()`.
 
 `tanzanite run` builds and launches the Host. Before starting DCP, the Host builds the projects registered with `add_rust_app()`. DCP launches the executable reported by Cargo directly, so `tanzanite ps` shows the service process PID. The Host resolves manifest paths relative to its working directory. By default, each service runs in the directory containing its manifest. To select a workspace member or binary, use an expression such as `host.add_rust_app("jobs", tanzanite_rust::RustApp::new("../Cargo.toml").package("backend").bin("worker"))`.
 
@@ -129,11 +144,10 @@ Use `.with_reference()` to pass connection details to a process, container or st
 ```rust
 let api = host.add_process("api", "./api")
     .listen_tcp("http", "PORT")
-    .with_http_health_check("/ready")
-    .resource_ref();
+    .with_http_health_check("/ready");
 
 host.add_process("web", "./web")
-    .with_reference(&api)
+    .with_reference(api)
     .wait_for(api);
 ```
 
@@ -141,11 +155,11 @@ The Host sets `services__api__http__0` on `web` to a URL such as `http://127.0.0
 
 | Consumer configuration | Environment supplied by the Host |
 | --- | --- |
-| `.with_reference("api")` or `.with_reference(&api)` | One `services__api__<endpoint>__0` URL per endpoint, unless the service exports a connection string. |
-| `.with_reference(&cache)` in the Redis example | Only `ConnectionStrings__cache`, read with `tanzanite::discovery::connection_string("cache")?`. A provider can export a literal or a value derived from its own endpoint. |
-| `.with_reference(&redis)` for the Redis endpoint | Only `services__cache__redis__0`, even when the service exports a connection string. |
-| `.with_reference_as(&redis, "store")` | The same URL under `services__store__redis__0`. Aliases are local to the consumer. Use ASCII letters and digits with optional single `-` or `_` separators. |
-| `.env("DB_ADDR", redis.address())` | A custom key containing `host:port`. Endpoint references also provide `.host()`, `.port()` and `.url()`. Explicit `.env()` settings take precedence over generated variables. |
+| `.with_reference(api)` or `.with_reference("api")` | One `services__api__<endpoint>__0` URL per endpoint, unless the service exports a connection string. |
+| `.with_reference(cache)` in the Redis example | Only `ConnectionStrings__cache`, read with `tanzanite::discovery::connection_string("cache")?`. A provider can export a literal or a value derived from its own endpoint. |
+| `.with_reference(cache.endpoint("redis"))` | Only `services__cache__redis__0`, even when the service exports a connection string. |
+| `.with_reference_as(cache.endpoint("redis"), "store")` | The same URL under `services__store__redis__0`. Aliases are local to the consumer. Use ASCII letters and digits with optional single `-` or `_` separators. |
+| `.env("DB_ADDR", cache.endpoint("redis").address())` | A custom key containing `host:port`. Endpoint references also provide `.host()`, `.port()` and `.url()`. Explicit `.env()` settings take precedence over generated variables. |
 
 Endpoints named `http` and `https` use the matching URL scheme. Other endpoints default to `tcp`. Set `.with_endpoint_scheme("admin", "https")` on the provider to change the URL and dashboard link. The service must configure TLS itself.
 
@@ -161,7 +175,7 @@ The [Redis example](examples/redis-api/host/src/main.rs) checks the Redis port a
 | `.wait_for(service)` | DCP reports the service running, its endpoints are published and every configured check is healthy. Without checks, only the running state and published endpoints are required. |
 | `.wait_for_completion(task)` | A process marked with `.run_to_completion()` has exited with code 0. Failure stops startup and the Host cleans up the session. |
 
-You can pass a resource name, an owned `.resource_ref()` or a reference to one. For `wait_for`, passing an endpoint selects the owning service. The Host validates wait targets and rejects cycles before building any registered projects.
+Pass a resource handle directly to `wait_for` or `wait_for_completion`. Resource names and owned references from `.resource_ref()` also work. For `wait_for`, passing an endpoint selects the owning service. The Host validates wait targets and rejects cycles before building any registered projects.
 
 For example, suppose `./migrate` and `./api` read the database address from `DB_ADDR`. The database process exposes an HTTP readiness endpoint in addition to its SQL port. This Host waits for database readiness, runs the migration once and starts the API only after migration succeeds.
 
@@ -169,17 +183,16 @@ For example, suppose `./migrate` and `./api` read the database address from `DB_
 let db = host.add_process("db", "./database")
     .tcp("sql", 5432)
     .tcp("admin", 8081)
-    .with_http_health_check_on("admin", "/ready")
-    .endpoint("sql");
+    .with_http_health_check_on("admin", "/ready");
+let sql = db.endpoint("sql");
 
 let migration = host.add_process("migrate", "./migrate")
-    .env("DB_ADDR", db.address())
-    .wait_for(&db)
-    .run_to_completion()
-    .resource_ref();
+    .env("DB_ADDR", sql.address())
+    .wait_for(db)
+    .run_to_completion();
 
 host.add_process("api", "./api")
-    .env("DB_ADDR", db.address())
+    .env("DB_ADDR", sql.address())
     .listen_tcp("http", "PORT")
     .with_http_health_check("/health")
     .wait_for(db)
@@ -265,7 +278,7 @@ By default, Tanzanite uses the interpreter in the project's `.venv`. If no virtu
 | --- | --- |
 | `add_pnpm_script(name, workspace, script)` | Run a script in the selected package with `pnpm run` |
 | `add_pnpm_exec(name, workspace, command)` | Invoke an executable in the selected package with `pnpm exec` |
-| `add_turbo_build(name, workspace, task)` | Run a Turbo task before services start and check its exit code |
+| `add_turbo_build(name, workspace, task)` | Register a one-off Turbo task and return its handle for `wait_for_completion()` |
 | `add_turbo_task(name, workspace, task)` | Register a long-running Turbo task, such as a dev server, as a process |
 
 ```rust
@@ -274,14 +287,21 @@ use tanzanite_turbo::{TurboAppExt, TurboWorkspace};
 
 let web = TurboWorkspace::new("..").filter("@tanzanite/web");
 host.add_turbo_build("build-web", web.clone(), "build")?;
-host.add_turbo_task("web", web, "dev")?.listen_tcp("http", "PORT");
 
-let api = PnpmWorkspace::new("..").filter("@tanzanite/api");
+let package = PnpmWorkspace::new("..").filter("@tanzanite/api");
 let python = if cfg!(windows) { "python.exe" } else { "python3" };
-host.add_pnpm_exec("api", api, python)?.arg("server.py").listen_tcp("http", "PORT");
+let api = host.add_pnpm_exec("api", package, python)?
+    .arg("server.py")
+    .listen_tcp("http", "PORT");
+host.add_turbo_task("web", web, "dev")?
+    .listen_tcp("http", "PORT")
+    .with_reference(api)
+    .wait_for_tcp(api.endpoint("http"));
 ```
 
-Workspace paths are relative to the Host working directory. Both integrations support multiple calls to `.filter()` and pass the selectors to the respective tool unchanged. pnpm requires `pnpm-workspace.yaml`, and Turbo requires `turbo.json` or `turbo.jsonc`. To pass the DCP-assigned `PORT` to a Turbo dev task, add it to that task's `passThroughEnv`. Register each server that needs a port as its own Host resource with a package filter so you can inspect it individually with `ps` and `logs`. The PID belongs to the command DCP launches.
+The standalone `build-web` task runs before both services. To let the API start during the build, save the handle returned by `add_turbo_build(...)?` as `assets` and add `.wait_for_completion(assets)` to the web service.
+
+Workspace paths are relative to the Host working directory. Both integrations support multiple calls to `.filter()` and pass the selectors to the respective tool unchanged. pnpm requires `pnpm-workspace.yaml`, and Turbo requires `turbo.json` or `turbo.jsonc`. Add `PORT` and `services__api__http__0` to the dev task's `passThroughEnv` so the web server receives its port and the API URL. Register each server that needs a port as its own Host resource with a package filter so you can inspect it individually with `ps` and `logs`. The PID belongs to the command DCP launches.
 
 To register a one-off pnpm script, use `host.add_pnpm_script("lint", workspace, "lint")?.run_to_completion();`. This standalone task runs before services start. Use [startup dependencies](#health-checks-and-startup-dependencies) to run a task after a service becomes ready. If the Host defines only one-off tasks, it cleans up the session and exits after the last task finishes. [Example with a Python API and a Node.js web app](examples/monorepo/README.md)
 

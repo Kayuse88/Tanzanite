@@ -4,7 +4,7 @@ use tanzanite_turbo::{TurboAppExt, TurboWorkspace};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = Host::new();
+    let app = Host::new();
     let package = PnpmWorkspace::new("..").filter("@fixture/app");
     app.add_pnpm_script("script", package.clone(), "probe")?
         .arg("direct")

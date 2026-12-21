@@ -3,7 +3,7 @@ use tanzanite_host::Host;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut app = Host::new();
+    let app = Host::new();
     let redis = app
         .add_container(std::env::var("TANZANITE_TEST_CACHE_NAME")?, "redis:7")
         .tcp("redis", 6379)

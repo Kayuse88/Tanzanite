@@ -11,9 +11,9 @@ use tokio::time::timeout;
 const STEP: &str = "TANZANITE_STARTUP_TEST_STEP";
 const TEST: &str = "runs_tasks_in_order_and_stops_after_failure";
 
-fn add_step(app: &mut Host, cwd: &Path, name: &str, startup: bool) -> Result<()> {
-    let mut child = app.add_process(name, std::env::current_exe()?);
-    child
+fn add_step(app: &Host, cwd: &Path, name: &str, startup: bool) -> Result<()> {
+    let child = app
+        .add_process(name, std::env::current_exe()?)
         .cwd(cwd)
         .arg("--ignored")
         .arg("--exact")
@@ -52,16 +52,16 @@ async fn runs_tasks_in_order_and_stops_after_failure() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let trace = dir.path().join("steps");
     let limit = Duration::from_secs(60);
-    let mut app = Host::new();
-    add_step(&mut app, dir.path(), "first", true)?;
-    add_step(&mut app, dir.path(), "second", true)?;
+    let app = Host::new();
+    add_step(&app, dir.path(), "first", true)?;
+    add_step(&app, dir.path(), "second", true)?;
     timeout(limit, app.run()).await??;
     ensure!(fs::read_to_string(&trace)? == "first\nsecond\n");
 
-    let mut app = Host::new();
-    add_step(&mut app, dir.path(), "service", false)?;
-    add_step(&mut app, dir.path(), "fail", true)?;
-    add_step(&mut app, dir.path(), "later", true)?;
+    let app = Host::new();
+    add_step(&app, dir.path(), "service", false)?;
+    add_step(&app, dir.path(), "fail", true)?;
+    add_step(&app, dir.path(), "later", true)?;
     let error = timeout(limit, app.run())
         .await?
         .expect_err("failed task must stop startup");

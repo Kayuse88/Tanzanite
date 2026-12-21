@@ -10,7 +10,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(dcp.canonicalize()?.starts_with(cache));
     fs::write("observed-dcp.txt", dcp.to_str().unwrap())?;
 
-    let mut app = tanzanite_host::Host::new();
+    let app = tanzanite_host::Host::new();
     app.add_rust_app("worker", "worker/Cargo.toml");
     app.run().await?;
     Ok(())

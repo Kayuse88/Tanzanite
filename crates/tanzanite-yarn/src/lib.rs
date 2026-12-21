@@ -5,7 +5,7 @@
 //! use tanzanite::ResourceBuilder;
 //! use tanzanite_yarn::{YarnAppExt, YarnWorkspace};
 //!
-//! let mut app = ResourceBuilder::new();
+//! let app = ResourceBuilder::new();
 //! let web = YarnWorkspace::new("../frontend").package("@acme/web");
 //! app.add_yarn_script("web", web, "dev")?.listen_tcp("http", "PORT");
 //! app.add_yarn_exec("check", "../frontend", "tsc")?.arg("--noEmit").run_to_completion();
@@ -54,7 +54,7 @@ impl YarnWorkspace {
 
     fn register<'a>(
         self,
-        builder: &'a mut ResourceBuilder,
+        builder: &'a ResourceBuilder,
         name: String,
         verb: &str,
         target: String,
@@ -103,7 +103,7 @@ impl YarnWorkspace {
             !executable.as_os_str().is_empty(),
             "empty Yarn executable for '{name}'"
         );
-        let mut resource = if executable
+        let resource = if executable
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("cjs"))
         {
@@ -114,10 +114,10 @@ impl YarnWorkspace {
                     path.display()
                 )
             })?;
-            let mut process =
-                builder.add_process(name, if cfg!(windows) { "node.exe" } else { "node" });
-            process.arg("--").arg(script);
-            process
+            builder
+                .add_process(name, if cfg!(windows) { "node.exe" } else { "node" })
+                .arg("--")
+                .arg(script)
         } else {
             #[cfg(windows)]
             let executable = match executable.extension() {
@@ -136,8 +136,7 @@ impl YarnWorkspace {
         if let Some(package) = self.package {
             resource.arg("workspace").arg("--").arg(package);
         }
-        resource.arg(verb).arg("--").arg(target);
-        Ok(resource)
+        Ok(resource.arg(verb).arg("--").arg(target))
     }
 }
 
@@ -199,7 +198,7 @@ impl<P: Into<PathBuf>> From<P> for YarnWorkspace {
 pub trait YarnAppExt {
     /// Run a package script with `yarn run`. Append script arguments with `.arg()`.
     fn add_yarn_script(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<YarnWorkspace>,
         script: impl Into<String>,
@@ -210,7 +209,7 @@ pub trait YarnAppExt {
     /// letters, digits and `-_./:+@`. Use `.arg()` for individual arguments,
     /// including values with spaces. Put shell expressions in a package script.
     fn add_yarn_exec(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<YarnWorkspace>,
         command: impl Into<String>,
@@ -219,7 +218,7 @@ pub trait YarnAppExt {
 
 impl YarnAppExt for ResourceBuilder {
     fn add_yarn_script(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<YarnWorkspace>,
         script: impl Into<String>,
@@ -230,7 +229,7 @@ impl YarnAppExt for ResourceBuilder {
     }
 
     fn add_yarn_exec(
-        &mut self,
+        &self,
         name: impl Into<String>,
         workspace: impl Into<YarnWorkspace>,
         command: impl Into<String>,
@@ -262,7 +261,7 @@ mod tests {
         let workspace = YarnWorkspace::new(dir.path())
             .package("@scope/web")
             .executable("tools/custom yarn.exe");
-        let mut host = ResourceBuilder::new();
+        let host = ResourceBuilder::new();
         host.add_yarn_script("web", workspace, "--dev server")
             .unwrap()
             .arg("--version")
@@ -296,7 +295,7 @@ mod tests {
     #[test]
     fn project_exec_uses_yarn_without_a_workspace_selector() {
         let dir = project();
-        let mut host = ResourceBuilder::new();
+        let host = ResourceBuilder::new();
         let workspace = YarnWorkspace::from(dir.path());
         #[cfg(windows)]
         let workspace = workspace.executable("yarn.exe");
@@ -321,7 +320,7 @@ mod tests {
         let dir = project();
         let cli = Path::new("tools/yarn cli.cjs");
         let workspace = YarnWorkspace::new(dir.path()).executable(cli);
-        let mut host = ResourceBuilder::new();
+        let host = ResourceBuilder::new();
         host.add_yarn_exec("tool", workspace, "./tools/check")
             .unwrap()
             .arg("$HOME");
@@ -349,7 +348,7 @@ mod tests {
     #[test]
     fn invalid_inputs_leave_the_host_unmodified() {
         let dir = project();
-        let mut host = ResourceBuilder::new();
+        let host = ResourceBuilder::new();
         assert!(host
             .add_yarn_exec("tool", dir.path(), "echo && exit")
             .is_err());

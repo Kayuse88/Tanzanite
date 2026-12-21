@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn actions_follow_workload_state() {
-        let mut host = Host::new();
+        let host = Host::new();
         host.add_process("api", "server");
         let spec = &host.model().resources[0];
         let mut status = Observation::default().status(spec).unwrap();
@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn controls_only_accept_one_command_per_ready_service() {
-        let mut host = Host::new();
+        let host = Host::new();
         host.add_process("build", "builder").run_to_completion();
         host.add_process("api", "server");
         host.add_container("cache", "redis:7");

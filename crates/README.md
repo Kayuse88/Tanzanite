@@ -29,7 +29,7 @@ use tanzanite_host::Host;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut host = Host::new();
+    let host = Host::new();
     host.add_process("rust-version", "rustc")
         .arg("--version")
         .run_to_completion();
@@ -39,21 +39,22 @@ async fn main() -> anyhow::Result<()> {
 
 Run `tanzanite run` in the project directory. For a long-running service, try [Hello HTTP](https://github.com/Kayuse88/Tanzanite/tree/main/examples/hello-http) and use `tanzanite ps` and `tanzanite logs web` from another terminal.
 
+`host.run().await` is shorthand for `host.build()?.run().await`. To inspect the configuration first, use `let app = host.build()?;` and read `app.model()`. Building consumes the Host and returns a validated `Application`. The application prepares executables and starts DCP when you call `app.run().await`.
+
 The dashboard opens automatically for local services. Use `tanzanite run --no-open` to skip the browser or `--no-dashboard` to disable the dashboard and telemetry receiver.
 
 After startup, use the dashboard’s **Resources** list or run `tanzanite stop web`, `tanzanite start web` or `tanzanite restart web` to control one service. Other services keep running and published addresses stay the same. One-off tasks are excluded. Starting or restarting a container recreates it and may discard data stored inside it.
 
 ## Discover a service
 
-Use `with_reference` to pass the API's URL to a consumer. Add a wait when the consumer needs the API to be ready at startup.
+`add_process` returns a copyable resource handle. Pass the same handle to `with_reference` for the API's URL and to `wait_for` when the consumer needs the API to be ready at startup.
 
 ```rust
 let api = host.add_process("api", "./api")
     .listen_tcp("http", "PORT")
-    .with_http_health_check("/ready")
-    .resource_ref();
+    .with_http_health_check("/ready");
 host.add_process("web", "./web")
-    .with_reference(&api)
+    .with_reference(api)
     .wait_for(api);
 ```
 
@@ -66,15 +67,14 @@ The Host checks service health during startup and throughout the session. In thi
 ```rust
 let db = host.add_process("db", "./database")
     .tcp("sql", 5432)
-    .with_tcp_health_check("sql")
-    .endpoint("sql");
+    .with_tcp_health_check("sql");
+let sql = db.endpoint("sql");
 let migration = host.add_process("migrate", "./migrate")
-    .env("DB_ADDR", db.address())
-    .wait_for(&db)
-    .run_to_completion()
-    .resource_ref();
+    .env("DB_ADDR", sql.address())
+    .wait_for(db)
+    .run_to_completion();
 host.add_process("api", "./api")
-    .env("DB_ADDR", db.address())
+    .env("DB_ADDR", sql.address())
     .listen_tcp("http", "PORT")
     .with_http_health_check("/health")
     .wait_for(db)
@@ -100,6 +100,8 @@ For more examples, see the [project guide](https://github.com/Kayuse88/Tanzanite
 ## Build an integration
 
 Depend on `tanzanite` for the application model and implement an extension trait on `tanzanite::ResourceBuilder`. A `tanzanite_host::Host` gives you access to those methods and runs the application through DCP. Enable the optional `cargo` feature on `tanzanite` if your integration builds Cargo projects.
+
+Use `&self` on registration methods so callers can hold several resource handles at once. Return the handle from `add_process` or `add_process_with` after configuring it. During configuration, `ResourceBuilder::model()` returns an owned snapshot. After `Host::build()`, `Application::model()` borrows the validated model.
 
 ## Upgrade from 0.1
 

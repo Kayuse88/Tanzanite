@@ -16,51 +16,49 @@ use uuid::Uuid;
 const TEST: &str = "discovered_urls_survive_producer_restart";
 const ROLE: &str = "TANZANITE_DISCOVERY_TEST_ROLE";
 
-fn process<'a>(host: &'a mut Host, name: &str) -> Result<Resource<'a, Process>> {
-    let mut child = host.add_process(name, env::current_exe()?);
-    child
+fn process<'a>(host: &'a Host, name: &str) -> Result<Resource<'a, Process>> {
+    Ok(host
+        .add_process(name, env::current_exe()?)
         .arg("--ignored")
         .arg("--exact")
         .arg(TEST)
-        .env(ROLE, name);
-    Ok(child)
+        .env(ROLE, name))
 }
 
 async fn run_host() -> Result<()> {
-    let mut host = Host::new();
+    let host = Host::new();
     // Discovery needs the DCP addresses but must not wait for the provider to start.
-    process(&mut host, "configure")?
+    let configure = process(&host, "configure")?
         .env("services__backend__http__0", "explicit")
         .with_reference_as("catalog-api", "backend")
         .run_to_completion();
-    let mut api = process(&mut host, "catalog-api")?;
-    api.listen_tcp("http", "PUBLIC_PORT")
+    let api = process(&host, "catalog-api")?
+        .listen_tcp("http", "PUBLIC_PORT")
         .listen_tcp("admin", "ADMIN_PORT")
         .with_endpoint_scheme("admin", "http")
         .with_http_health_check_on("http", "/")
         .with_http_health_check_on("admin", "/")
-        .wait_for_completion("configure");
+        .wait_for_completion(configure);
     let http = api.endpoint("http");
     let admin = api.endpoint("admin");
-    let catalog = api.resource_ref();
 
-    let mut store = process(&mut host, "store")?;
-    let sql = store.listen_tcp("sql", "SQL_PORT").endpoint("sql");
+    let store = process(&host, "store")?.listen_tcp("sql", "SQL_PORT");
+    let sql = store.endpoint("sql");
     store.with_connection_string(sql.address());
 
-    process(&mut host, "probe")?
-        .with_reference(catalog)
+    process(&host, "probe")?
+        .with_reference(api)
         .with_reference_as(&admin, "ops-ui")
-        .with_reference_as("store", "inventory-db")
+        .with_reference_as(store, "inventory-db")
         .with_reference_as(&sql, "raw-db")
         .env("DB_ADDR", sql.address())
         .env("API_URL", http.url())
         .env("API_ADDR", http.address())
         .env("API_HOST", http.host())
         .env("API_PORT", http.port())
-        .wait_for("catalog-api")
+        .wait_for(api)
         .run_to_completion();
-    host.run().await
+    host.build()?.run().await
 }
 
 async fn serve(port: &str, label: &'static str) -> Result<()> {

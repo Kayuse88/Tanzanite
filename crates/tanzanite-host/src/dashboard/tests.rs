@@ -9,13 +9,13 @@ const ORIGIN: &str = "http://127.0.0.1:12345";
 
 #[test]
 fn only_local_desktop_services_open_a_browser_by_default() {
-    let mut host = Host::new();
+    let host = Host::new();
     host.add_process("build", "build").run_to_completion();
     let desktop = |key: &str| (key == "DISPLAY").then(|| OsString::from(":0"));
-    assert!(!open_by_default(host.model(), desktop));
+    assert!(!open_by_default(&host.model(), desktop));
 
     host.add_process("web", "web");
-    let model = host.model();
+    let model = &host.model();
     assert!(open_by_default(model, desktop));
     assert!(open_by_default(model, |key| {
         (key == "WAYLAND_DISPLAY").then(|| "wayland-0".into())

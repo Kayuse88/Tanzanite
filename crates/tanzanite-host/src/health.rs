@@ -163,12 +163,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_worst_check_supplies_the_status_and_reason() {
-        let mut host = Host::new();
+        let host = Host::new();
         host.add_process("worker", "run")
             .with_health_check("heartbeat", |_| async { HealthStatus::Healthy })
             .with_health_check("cache", |_| async { HealthReport::degraded("slow") })
             .with_health_check("queue", |_| async { HealthReport::unhealthy("offline") });
-        let mut spec = host.model().resources[0].clone();
+        let mut spec = host.model().resources.remove(0);
         let http = http_client().unwrap();
         let ctx = context(&spec, &Observation::default()).unwrap();
         for expected in [
@@ -183,7 +183,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_hung_check_has_a_deadline() {
-        let mut host = Host::new();
+        let host = Host::new();
         host.add_process("worker", "run")
             .with_health_check("queue", |_| future::pending::<HealthReport>());
         let spec = &host.model().resources[0];

@@ -6,7 +6,7 @@
 //! ```
 //! use tanzanite::ResourceBuilder;
 //!
-//! let mut app = ResourceBuilder::new();
+//! let app = ResourceBuilder::new();
 //! app.add_container("cache", "redis:7").tcp("redis", 6379);
 //! app.validate()?;
 //! # Ok::<(), anyhow::Error>(())

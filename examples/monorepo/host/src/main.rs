@@ -5,7 +5,7 @@ use tanzanite_turbo::{TurboAppExt, TurboWorkspace};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut host = Host::new();
+    let host = Host::new();
     let web = TurboWorkspace::new("..").filter("@tanzanite/web");
     host.add_turbo_build("build-web", web.clone(), "build")?;
 
@@ -21,11 +21,10 @@ async fn main() -> Result<()> {
             python,
         )?
         .arg("server.py")
-        .listen_tcp("http", "PORT")
-        .endpoint("http");
+        .listen_tcp("http", "PORT");
     host.add_turbo_task("web", web, "dev")?
         .listen_tcp("http", "PORT")
-        .with_reference(&api)
-        .wait_for_tcp(api);
+        .with_reference(api)
+        .wait_for_tcp(api.endpoint("http"));
     host.run().await
 }

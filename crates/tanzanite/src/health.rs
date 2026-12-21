@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn http_resolves_named_or_only_endpoint_after_the_whole_declaration() {
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_process("api", "server")
             .with_http_health_check("/health?mode=ready")
             .tcp("admin", 3001)
@@ -171,18 +171,19 @@ mod tests {
             .with_http_health_check("/ready");
         app.validate().unwrap();
 
-        let api = &app.model().resources[0];
+        let model = app.model();
+        let api = &model.resources[0];
         assert_eq!(api.health_checks[0].endpoint(api), Some("http"));
         assert_eq!(api.health_checks[1].endpoint(api), Some("admin"));
-        let cache = &app.model().resources[1];
+        let cache = &model.resources[1];
         assert_eq!(cache.health_checks[0].endpoint(cache), Some("management"));
     }
 
     #[test]
     fn check_targets_must_be_unambiguous_and_exist_on_the_service() {
         for case in ["none", "ambiguous", "http", "tcp", "blank"] {
-            let mut app = ResourceBuilder::new();
-            let mut server = app.add_process("api", "server");
+            let app = ResourceBuilder::new();
+            let server = app.add_process("api", "server");
             match case {
                 "none" => server.with_http_health_check("/health"),
                 "ambiguous" => server
@@ -215,7 +216,7 @@ mod tests {
             "/a\r\n",
             "/#fragment",
         ] {
-            let mut app = ResourceBuilder::new();
+            let app = ResourceBuilder::new();
             app.add_process("web", "server")
                 .tcp("http", 80)
                 .with_http_health_check(path);
@@ -229,7 +230,7 @@ mod tests {
 
     #[tokio::test]
     async fn custom_checks_receive_context_and_accept_status_or_report() {
-        let mut app = ResourceBuilder::new();
+        let app = ResourceBuilder::new();
         app.add_process("worker", "run")
             .with_health_check("basic", |ctx| async move {
                 assert_eq!(ctx.resource, "worker");
@@ -237,7 +238,7 @@ mod tests {
             })
             .with_health_check("queue", |_| async { HealthReport::degraded("slow") });
         app.validate().unwrap();
-        let model = app.model().clone();
+        let model = app.model();
         let checks = &model.resources[0].health_checks;
         let ctx = HealthCheckContext {
             resource: "worker".into(),
