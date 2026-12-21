@@ -144,22 +144,53 @@ mod tests {
     use crate::Host;
 
     #[tokio::test]
+    async fn web_endpoints_publish_distinct_urls_to_container_consumers() {
+        let host = Host::new();
+        let api = host
+            .add_container("api", "server")
+            .http_endpoint(8080)
+            .https_endpoint(8443);
+        host.add_container("web", "web")
+            .reference(api)
+            .env("SECURE_URL", api.get_endpoint("https").url());
+        let app = host.build().unwrap();
+        let model = app.model();
+        let mut web = model.resources[1].clone();
+        web.env.extend(model.reference_env(&web).unwrap());
+        let env: BTreeMap<_, _> = Discovery::default()
+            .environment(&web, model, &Observation::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            env["services__api__http__0"],
+            "http://api.dev.internal:8080"
+        );
+        assert_eq!(
+            env["services__api__https__0"],
+            "https://api.dev.internal:8443"
+        );
+        assert_eq!(env["SECURE_URL"], env["services__api__https__0"]);
+    }
+
+    #[tokio::test]
     async fn containers_receive_internal_ports_and_only_the_referenced_host_tunnel() {
         let host = Host::new();
         let db = host.add_container("cache", "redis:7");
         let redis = db
-            .tcp("redis", 6379)
-            .with_endpoint_scheme("redis", "redis")
-            .endpoint("redis");
-        db.with_connection_string(redis.url());
+            .endpoint("redis", 6379)
+            .endpoint_scheme("redis", "redis")
+            .get_endpoint("redis");
+        db.connection_string(redis.url());
         let api = host
             .add_process("api", "server")
-            .listen_tcp("admin", "PORT")
-            .with_endpoint_scheme("admin", "https")
-            .endpoint("admin");
+            .endpoint("admin", "PORT")
+            .endpoint_scheme("admin", "https")
+            .get_endpoint("admin");
         host.add_container("client", "client")
-            .with_reference_as(db, "store")
-            .with_reference(&api)
+            .reference_as(db, "store")
+            .reference(&api)
             .env("API_HOST", api.host())
             .env("API_PORT", api.port())
             .env("DB_ADDR", redis.address());

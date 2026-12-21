@@ -7,7 +7,7 @@
 //! use tanzanite::ResourceBuilder;
 //!
 //! let app = ResourceBuilder::new();
-//! app.add_container("cache", "redis:7").tcp("redis", 6379);
+//! app.add_container("cache", "redis:7").endpoint("redis", 6379);
 //! app.validate()?;
 //! # Ok::<(), anyhow::Error>(())
 //! ```
@@ -122,10 +122,30 @@ impl EndpointSpec {
     }
 }
 
-#[derive(Clone, Debug)]
+/// The backend port for a published endpoint. A number is a fixed target port.
+/// On a process, a string names the environment variable for a DCP-assigned port.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EndpointTarget {
     Fixed(u16),
     Dynamic { port_env: String },
+}
+
+impl From<u16> for EndpointTarget {
+    fn from(port: u16) -> Self {
+        Self::Fixed(port)
+    }
+}
+
+impl From<String> for EndpointTarget {
+    fn from(port_env: String) -> Self {
+        Self::Dynamic { port_env }
+    }
+}
+
+impl From<&str> for EndpointTarget {
+    fn from(port_env: &str) -> Self {
+        port_env.to_owned().into()
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

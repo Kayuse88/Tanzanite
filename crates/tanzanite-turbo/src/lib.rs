@@ -24,7 +24,7 @@
 //! let workspace = TurboWorkspace::new("../frontend").filter("@example/web");
 //! let assets = app.add_turbo_build("assets", workspace.clone(), "build")?;
 //! app.add_turbo_task("web", workspace, "dev")?
-//!     .listen_tcp("http", "PORT")
+//!     .http_endpoint("PORT")
 //!     .wait_for_completion(assets);
 //! # Ok(())
 //! # }
@@ -293,7 +293,7 @@ mod tests {
             .unwrap();
         app.add_turbo_task("web", workspace, "dev")
             .unwrap()
-            .listen_tcp("http", "PORT")
+            .http_endpoint("PORT")
             .arg("--my-arg")
             .arg("one value");
         app.validate().unwrap();

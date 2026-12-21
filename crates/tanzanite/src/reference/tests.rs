@@ -4,15 +4,14 @@ use crate::ResourceBuilder;
 #[test]
 fn whole_service_imports_preserve_names_and_allow_reciprocal_references() {
     let app = ResourceBuilder::new();
-    let web = app.add_container("web", "web").tcp("http", 80);
+    let web = app.add_container("web", "web").endpoint("http", 80);
     let api = app.add_process("catalog-api", "server");
-    web.with_reference(api)
-        .with_reference("catalog-api".to_string());
-    api.listen_tcp("http", "PORT")
-        .tcp("db-admin", 5000)
-        .with_reference(web);
-    let http = api.endpoint("http");
-    let admin = api.endpoint("db-admin");
+    web.reference(api).reference("catalog-api".to_string());
+    api.http_endpoint("PORT")
+        .endpoint("db-admin", 5000)
+        .reference(web);
+    let http = api.get_endpoint("http");
+    let admin = api.get_endpoint("db-admin");
     app.validate().unwrap();
     let model = app.model();
     for resource in &model.resources {
@@ -32,17 +31,17 @@ fn whole_service_imports_preserve_names_and_allow_reciprocal_references() {
 fn named_endpoints_and_connection_strings_are_independent() {
     let app = ResourceBuilder::new();
     let db = app.add_container("db", "postgres");
-    let sql = db.tcp("sql", 5432).endpoint("sql");
-    let metrics = db.tcp("metrics", 8000).endpoint("metrics");
-    db.with_connection_string(sql.address());
+    let sql = db.endpoint("sql", 5432).get_endpoint("sql");
+    let metrics = db.endpoint("metrics", 8000).get_endpoint("metrics");
+    db.connection_string(sql.address());
     app.add_process("migrate", "migrate")
         .run_to_completion()
-        .with_reference("db")
-        .with_reference_as("db", "Orders_DB")
-        .with_reference_as(&sql, "data")
-        .with_reference_as(sql.clone(), "data")
-        .with_reference_as(&metrics, "data")
-        .with_reference_as(&metrics, "admin");
+        .reference("db")
+        .reference_as("db", "Orders_DB")
+        .reference_as(&sql, "data")
+        .reference_as(sql.clone(), "data")
+        .reference_as(&metrics, "data")
+        .reference_as(&metrics, "admin");
     app.validate().unwrap();
     let model = app.model();
     let task = &model.resources[1];
@@ -63,16 +62,15 @@ fn named_endpoints_and_connection_strings_are_independent() {
 #[test]
 fn explicit_values_override_generated_variables_in_either_order() {
     let app = ResourceBuilder::new();
-    app.add_process("db", "run")
-        .with_connection_string("external");
-    app.add_process("api", "run").tcp("http", 5000);
+    app.add_process("db", "run").connection_string("external");
+    app.add_process("api", "run").endpoint("http", 5000);
     app.add_container("client", "client")
         .env("ConnectionStrings__db", "local")
-        .with_reference("db")
-        .with_reference("api")
+        .reference("db")
+        .reference("api")
         .env("services__api__http__0", "override");
     app.add_process("task", "task")
-        .with_reference("db")
+        .reference("db")
         .run_to_completion();
     app.validate().unwrap();
     let model = app.model();
@@ -88,9 +86,9 @@ fn explicit_values_override_generated_variables_in_either_order() {
 #[test]
 fn generated_variables_respect_platform_case_rules_and_port_reservations() {
     let app = ResourceBuilder::new();
-    app.add_process("api", "run").tcp("http", 5000);
+    app.add_process("api", "run").endpoint("http", 5000);
     app.add_process("client", "client")
-        .with_reference("api")
+        .reference("api")
         .env("SERVICES__API__HTTP__0", "manual");
     app.validate().unwrap();
     let model = app.model();
@@ -100,8 +98,8 @@ fn generated_variables_respect_platform_case_rules_and_port_reservations() {
     );
 
     app.add_process("other", "other")
-        .with_reference("api")
-        .listen_tcp("http", "services__api__http__0");
+        .reference("api")
+        .http_endpoint("services__api__http__0");
     let error = app.validate().unwrap_err().to_string();
     assert!(
         error.contains("already assigned") && error.contains("other"),
@@ -113,19 +111,17 @@ fn generated_variables_respect_platform_case_rules_and_port_reservations() {
 fn validates_aliases_and_rejects_distinct_providers_under_one_alias() {
     for alias in ["", "a__b", "foo-", "_bad", "bad key", "a=b", "a\0b"] {
         let app = ResourceBuilder::new();
-        app.add_container("api", "api").tcp("http", 8080);
+        app.add_container("api", "api").endpoint("http", 8080);
         app.add_process("worker", "worker")
-            .with_reference_as("api", alias);
+            .reference_as("api", alias);
         assert!(app.validate().unwrap_err().to_string().contains("alias"));
     }
     let app = ResourceBuilder::new();
-    app.add_process("one", "one")
-        .with_connection_string("secret");
-    app.add_process("two", "two")
-        .with_connection_string("secret");
+    app.add_process("one", "one").connection_string("secret");
+    app.add_process("two", "two").connection_string("secret");
     app.add_process("client", "client")
-        .with_reference("one")
-        .with_reference_as("two", "one");
+        .reference("one")
+        .reference_as("two", "one");
     let error = app.validate().unwrap_err().to_string();
     assert!(
         error.contains("conflict") && !error.contains("secret"),
@@ -143,16 +139,16 @@ fn references_require_a_service_and_an_exported_value() {
         let app = ResourceBuilder::new();
         app.add_process("build", "run").run_to_completion();
         app.add_process("worker", "run");
-        app.add_process("consumer", "run").with_reference(target);
+        app.add_process("consumer", "run").reference(target);
         let error = app.validate().unwrap_err().to_string();
         assert!(error.contains(target) && error.contains(reason), "{error}");
     }
     let app = ResourceBuilder::new();
     let missing = app
         .add_container("cache", "redis")
-        .with_connection_string("secret")
-        .endpoint("missing");
-    app.add_process("api", "run").with_reference(missing);
+        .connection_string("secret")
+        .get_endpoint("missing");
+    app.add_process("api", "run").reference(missing);
     let error = app.validate().unwrap_err().to_string();
     assert!(error.contains("cache.missing") && !error.contains("secret"));
 }
@@ -163,11 +159,15 @@ fn connection_strings_can_only_export_the_providers_own_endpoints() {
         let app = ResourceBuilder::new();
         let http = app
             .add_process("server", "run")
-            .tcp("http", 8080)
-            .endpoint("http");
+            .endpoint("http", 8080)
+            .get_endpoint("http");
         let db = app.add_container("db", "db");
-        let endpoint = if other { http } else { db.endpoint("missing") };
-        db.with_connection_string(endpoint.url());
+        let endpoint = if other {
+            http
+        } else {
+            db.get_endpoint("missing")
+        };
+        db.connection_string(endpoint.url());
         let error = app.validate().unwrap_err().to_string();
         assert!(
             error.contains("connection string") && error.contains("db"),
@@ -176,7 +176,7 @@ fn connection_strings_can_only_export_the_providers_own_endpoints() {
     }
     let app = ResourceBuilder::new();
     app.add_process("build", "run")
-        .with_connection_string("secret")
+        .connection_string("secret")
         .run_to_completion();
     let error = app.validate().unwrap_err().to_string();
     assert!(error.contains("startup task") && !error.contains("secret"));
@@ -196,7 +196,7 @@ fn every_endpoint_projection_validates_the_target() {
     ] {
         assert_eq!(value.endpoint(), Some(&endpoint));
         let app = ResourceBuilder::new();
-        app.add_process("cache", "run").tcp("redis", 6379);
+        app.add_process("cache", "run").endpoint("redis", 6379);
         app.add_container("client", "client").env("VALUE", value);
         assert!(app
             .validate()
@@ -211,13 +211,13 @@ fn every_endpoint_projection_validates_the_target() {
 fn schemes_infer_protocols_and_support_overrides_before_or_after_declaration() {
     let app = ResourceBuilder::new();
     app.add_process("api", "run")
-        .tcp("http", 8080)
-        .tcp("https", 8443)
-        .tcp("other", 7000)
-        .with_endpoint_scheme("admin", "https")
+        .endpoint("http", 8080)
+        .endpoint("https", 8443)
+        .endpoint("other", 7000)
+        .endpoint_scheme("admin", "https")
         .listen_tcp("admin", "PORT")
-        .tcp("db", 9000)
-        .with_endpoint_scheme("db", "postgres+custom");
+        .endpoint("db", 9000)
+        .endpoint_scheme("db", "postgres+custom");
     app.validate().unwrap();
     let endpoints = &app.model().resources[0].endpoints;
     assert_eq!(
@@ -226,7 +226,7 @@ fn schemes_infer_protocols_and_support_overrides_before_or_after_declaration() {
     );
 
     app.add_container("db", "db")
-        .with_endpoint_scheme("missing", "tcp");
+        .endpoint_scheme("missing", "tcp");
     assert!(app
         .validate()
         .unwrap_err()
@@ -235,8 +235,8 @@ fn schemes_infer_protocols_and_support_overrides_before_or_after_declaration() {
     for scheme in ["", "1http", "http://", "a b", "a_b", "a\n"] {
         let app = ResourceBuilder::new();
         app.add_container("db", "db")
-            .with_endpoint_scheme("sql", scheme)
-            .tcp("sql", 5432);
+            .endpoint_scheme("sql", scheme)
+            .endpoint("sql", 5432);
         assert!(app.validate().unwrap_err().to_string().contains("scheme"));
     }
 }

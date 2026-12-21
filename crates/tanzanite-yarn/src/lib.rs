@@ -7,7 +7,7 @@
 //!
 //! let app = ResourceBuilder::new();
 //! let web = YarnWorkspace::new("../frontend").package("@acme/web");
-//! app.add_yarn_script("web", web, "dev")?.listen_tcp("http", "PORT");
+//! app.add_yarn_script("web", web, "dev")?.http_endpoint("PORT");
 //! app.add_yarn_exec("check", "../frontend", "tsc")?.arg("--noEmit").run_to_completion();
 //! # Ok::<(), anyhow::Error>(())
 //! ```
@@ -267,7 +267,7 @@ mod tests {
             .arg("--version")
             .arg("--")
             .arg("two words")
-            .listen_tcp("http", "PORT");
+            .http_endpoint("PORT");
         host.validate().unwrap();
         let resource = &host.model().resources[0];
         let ResourceKindSpec::Process { program, args, cwd } = &resource.kind else {

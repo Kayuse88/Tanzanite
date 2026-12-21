@@ -131,7 +131,7 @@ mod tests {
         let host = ResourceBuilder::new();
         host.add_node_app("web", project.path(), "my server.js")
             .unwrap()
-            .listen_tcp("http", "PORT")
+            .http_endpoint("PORT")
             .arg("--label")
             .arg("two words");
         host.validate().unwrap();

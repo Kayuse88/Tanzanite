@@ -30,27 +30,27 @@ async fn run_host() -> Result<()> {
     // Discovery needs the DCP addresses but must not wait for the provider to start.
     let configure = process(&host, "configure")?
         .env("services__backend__http__0", "explicit")
-        .with_reference_as("catalog-api", "backend")
+        .reference_as("catalog-api", "backend")
         .run_to_completion();
     let api = process(&host, "catalog-api")?
-        .listen_tcp("http", "PUBLIC_PORT")
-        .listen_tcp("admin", "ADMIN_PORT")
-        .with_endpoint_scheme("admin", "http")
-        .with_http_health_check_on("http", "/")
-        .with_http_health_check_on("admin", "/")
+        .http_endpoint("PUBLIC_PORT")
+        .endpoint("admin", "ADMIN_PORT")
+        .endpoint_scheme("admin", "http")
+        .http_health_check_on("http", "/")
+        .http_health_check_on("admin", "/")
         .wait_for_completion(configure);
-    let http = api.endpoint("http");
-    let admin = api.endpoint("admin");
+    let http = api.get_endpoint("http");
+    let admin = api.get_endpoint("admin");
 
-    let store = process(&host, "store")?.listen_tcp("sql", "SQL_PORT");
-    let sql = store.endpoint("sql");
-    store.with_connection_string(sql.address());
+    let store = process(&host, "store")?.endpoint("sql", "SQL_PORT");
+    let sql = store.get_endpoint("sql");
+    store.connection_string(sql.address());
 
     process(&host, "probe")?
-        .with_reference(api)
-        .with_reference_as(&admin, "ops-ui")
-        .with_reference_as(store, "inventory-db")
-        .with_reference_as(&sql, "raw-db")
+        .reference(api)
+        .reference_as(&admin, "ops-ui")
+        .reference_as(store, "inventory-db")
+        .reference_as(&sql, "raw-db")
         .env("DB_ADDR", sql.address())
         .env("API_URL", http.url())
         .env("API_ADDR", http.address())

@@ -199,11 +199,10 @@ mod tests {
     fn discovery_exposes_provider_names_and_schemes_without_connection_strings() {
         let app = Host::new();
         app.add_process("orders", "server")
-            .tcp("admin", 8080)
-            .with_endpoint_scheme("admin", "http")
-            .with_connection_string("private-value");
-        app.add_process("api", "api")
-            .with_reference_as("orders", "db");
+            .endpoint("admin", 8080)
+            .endpoint_scheme("admin", "http")
+            .connection_string("private-value");
+        app.add_process("api", "api").reference_as("orders", "db");
         let app = app.build().unwrap();
         let observed = Observation::default();
         let view = |i: usize| {
@@ -222,8 +221,8 @@ mod tests {
         let app = Host::new();
         let db = app
             .add_container("db", "postgres")
-            .tcp("sql", 5432)
-            .endpoint("sql");
+            .endpoint("sql", 5432)
+            .get_endpoint("sql");
         app.add_process("migrate", "migrate")
             .wait_for(&db)
             .run_to_completion();
@@ -247,16 +246,16 @@ mod tests {
         let app = Host::new();
         let cache = app
             .add_container("cache", "redis:7")
-            .tcp("redis", 6379)
-            .endpoint("redis");
+            .endpoint("redis", 6379)
+            .get_endpoint("redis");
         let db = app
             .add_container("db", "postgres:17")
-            .tcp("db", 5432)
-            .endpoint("db");
+            .endpoint("db", 5432)
+            .get_endpoint("db");
         let queue = app
             .add_process("queue", "worker")
-            .tcp("admin", 4000)
-            .endpoint("admin");
+            .endpoint("admin", 4000)
+            .get_endpoint("admin");
         app.add_process("api", "private/bin/server")
             .arg("--password=secret")
             .cwd("private")

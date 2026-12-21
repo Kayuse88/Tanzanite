@@ -45,11 +45,11 @@ async fn run_host() -> Result<()> {
     // It can finish as soon as the DB has bound its port, before HTTP is healthy.
     let prepare = process(&host, "prepare")?.run_to_completion();
     let db = process(&host, "db")?
-        .listen_tcp("http", "PORT")
-        .with_tcp_health_check("http")
-        .with_http_health_check("/health");
+        .http_endpoint("PORT")
+        .tcp_health_check("http")
+        .http_health_check("/health");
     let migration = process(&host, "migration")?
-        .env("DB_ADDR", db.endpoint("http").address())
+        .env("DB_ADDR", db.get_endpoint("http").address())
         .wait_for(db)
         .wait_for_completion(prepare)
         .run_to_completion();

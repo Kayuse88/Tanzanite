@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn readiness_requires_running_published_endpoints_and_configured_checks() {
         let app = Host::new();
-        app.add_process("db", "database").tcp("sql", 5432);
+        app.add_process("db", "database").endpoint("sql", 5432);
         let mut spec = app.model().resources.remove(0);
         let mut status = Observation::default().status(&spec).unwrap();
         status.state = "Running".into();
@@ -699,7 +699,7 @@ mod tests {
         app.add_process_with("web", "input.manifest", async move { Ok(file) })
             .cwd(executable.parent().unwrap())
             .arg("--serve")
-            .listen_tcp("http", "PORT");
+            .http_endpoint("PORT");
         let model = prepare(app.build().unwrap(), &std::env::current_dir().unwrap())
             .await
             .unwrap();

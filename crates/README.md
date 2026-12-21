@@ -47,16 +47,18 @@ After startup, use the dashboard’s **Resources** list or run `tanzanite stop w
 
 ## Discover a service
 
-`add_process` returns a copyable resource handle. Pass the same handle to `with_reference` for the API's URL and to `wait_for` when the consumer needs the API to be ready at startup.
+`add_process` returns a copyable resource handle. Pass the same handle to `reference` for the API's URL and to `wait_for` when the consumer needs the API to be ready at startup.
 
 ```rust
 let api = host.add_process("api", "./api")
-    .listen_tcp("http", "PORT")
-    .with_http_health_check("/ready");
+    .http_endpoint("PORT")
+    .http_health_check("/ready");
 host.add_process("web", "./web")
-    .with_reference(api)
+    .reference(api)
     .wait_for(api);
 ```
+
+`http_endpoint("PORT")` passes a DCP-assigned listening port to the local API in `PORT`. For fixed ports, use `http_endpoint(8080)` or `https_endpoint(8443)` on a process or container. HTTPS requires the service to configure TLS. Use `api.get_endpoint("http")` to reference just the HTTP endpoint.
 
 The Host sets `services__api__http__0` on `web`. Rust clients can use `tanzanite::discovery::service_url("api", "http")?` to read the URL. See [service discovery and references](https://github.com/Kayuse88/Tanzanite#service-discovery-and-references) for connection strings, aliases and container networking.
 
@@ -66,17 +68,17 @@ The Host checks service health during startup and throughout the session. In thi
 
 ```rust
 let db = host.add_process("db", "./database")
-    .tcp("sql", 5432)
-    .with_tcp_health_check("sql");
-let sql = db.endpoint("sql");
+    .endpoint("sql", 5432)
+    .tcp_health_check("sql");
+let sql = db.get_endpoint("sql");
 let migration = host.add_process("migrate", "./migrate")
     .env("DB_ADDR", sql.address())
     .wait_for(db)
     .run_to_completion();
 host.add_process("api", "./api")
     .env("DB_ADDR", sql.address())
-    .listen_tcp("http", "PORT")
-    .with_http_health_check("/health")
+    .http_endpoint("PORT")
+    .http_health_check("/health")
     .wait_for(db)
     .wait_for_completion(migration);
 ```

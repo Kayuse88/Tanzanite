@@ -6,6 +6,6 @@ use tanzanite_python::PythonAppExt;
 async fn main() -> Result<()> {
     let host = Host::new();
     host.add_python_app("web", "web", "server.py")?
-        .listen_tcp("http", "PORT");
+        .http_endpoint("PORT");
     host.run().await
 }

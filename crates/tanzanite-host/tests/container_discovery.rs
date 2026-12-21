@@ -20,20 +20,20 @@ async fn run_host() -> Result<()> {
     let host = Host::new();
     let cache = host
         .add_container("cache", "redis:7")
-        .tcp("redis", 6379)
-        .endpoint("redis");
+        .endpoint("redis", 6379)
+        .get_endpoint("redis");
     let server = host
         .add_process("server", env::current_exe()?)
         .arg("--ignored")
         .arg("--exact")
         .arg(TEST)
         .env(ROLE, "server")
-        .listen_tcp("redis", "PORT")
-        .endpoint("redis");
+        .endpoint("redis", "PORT")
+        .get_endpoint("redis");
     host.add_container("consumer", "redis:7")
         .env("DISCOVERY_CONSUMER", env::var("TANZANITE_RUN_ID")?)
-        .with_reference("cache")
-        .with_reference(&server)
+        .reference("cache")
+        .reference(&server)
         .env("CACHE_HOST", cache.host())
         .env("CACHE_PORT", cache.port())
         .env("SERVER_ADDR", server.address())

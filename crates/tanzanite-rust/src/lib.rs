@@ -50,9 +50,9 @@ pub trait RustAppExt {
     /// use tanzanite_rust::{RustApp, RustAppExt};
     ///
     /// let app = ResourceBuilder::new();
-    /// let api = app.add_rust_app("api", "../api/Cargo.toml").listen_tcp("http", "PORT");
+    /// let api = app.add_rust_app("api", "../api/Cargo.toml").http_endpoint("PORT");
     /// app.add_rust_app("jobs", RustApp::new("../Cargo.toml").package("backend").bin("worker"))
-    ///     .with_reference(api)
+    ///     .reference(api)
     ///     .wait_for(api);
     /// app.validate().unwrap();
     /// ```

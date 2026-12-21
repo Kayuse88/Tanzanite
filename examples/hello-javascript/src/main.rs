@@ -6,6 +6,6 @@ use tanzanite_javascript::JavaScriptAppExt;
 async fn main() -> Result<()> {
     let host = Host::new();
     host.add_javascript_app("web", "web", "start")?
-        .listen_tcp("http", "PORT");
+        .http_endpoint("PORT");
     host.run().await
 }

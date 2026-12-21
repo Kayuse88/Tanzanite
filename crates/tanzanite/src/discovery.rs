@@ -1,7 +1,7 @@
 //! Read connection details injected by a Tanzanite Host.
 //!
-//! Use the name passed to `with_reference` or the consumer's local alias
-//! from `with_reference_as`. These helpers read the same environment variables
+//! Use the name passed to `reference` or the consumer's local alias
+//! from `reference_as`. These helpers read the same environment variables
 //! that are available to non-Rust workloads.
 
 use anyhow::{anyhow, Result};

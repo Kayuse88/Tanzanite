@@ -103,15 +103,15 @@ async fn main() -> Result<()> {
     let host = Host::new();
     let cache = host
         .add_container("cache", "redis:7")
-        .tcp("redis", 6379)
-        .with_tcp_health_check("redis");
-    cache.with_connection_string(cache.endpoint("redis").address());
+        .endpoint("redis", 6379)
+        .tcp_health_check("redis");
+    cache.connection_string(cache.get_endpoint("redis").address());
 
     host.add_rust_app("api", "../api/Cargo.toml")
-        .listen_tcp("http", "PORT")
-        .with_reference(cache)
+        .http_endpoint("PORT")
+        .reference(cache)
         .wait_for(cache)
-        .with_http_health_check("/ping");
+        .http_health_check("/ping");
 
     host.build()?.run().await
 }
@@ -119,7 +119,7 @@ async fn main() -> Result<()> {
 
 With Docker or Podman running, launch this example using `tanzanite run --manifest-path examples/redis-api/host/Cargo.toml` from the repository root. Run `tanzanite ps` to find the API's `http` address. A request to `/ping` at that address returns `PONG` from Redis. [Redis API example](examples/redis-api)
 
-`add_process()` and `add_container()` return copyable resource handles. You can keep several handles, configure them in any order and pass the same handle to multiple consumers. Both `with_reference(cache)` and `wait_for(cache)` above refer to a single container.
+`add_process()` and `add_container()` return copyable resource handles. You can keep several handles, configure them in any order and pass the same handle to multiple consumers. Both `reference(cache)` and `wait_for(cache)` above refer to a single container.
 
 ### Build and run
 
@@ -135,19 +135,31 @@ app.run().await
 
 `tanzanite run` builds and launches the Host. Before starting DCP, the Host builds the projects registered with `add_rust_app()`. DCP launches the executable reported by Cargo directly, so `tanzanite ps` shows the service process PID. The Host resolves manifest paths relative to its working directory. By default, each service runs in the directory containing its manifest. To select a workspace member or binary, use an expression such as `host.add_rust_app("jobs", tanzanite_rust::RustApp::new("../Cargo.toml").package("backend").bin("worker"))`.
 
-The number in `.tcp(name, port)` is the **target port** on which the service listens. DCP assigns a separate loopback address and host port for clients. When you use `.listen_tcp("http", "PORT")` for a local process, DCP also assigns its listening port and passes it to the process as `PORT`.
+### Declare and retrieve endpoints
+
+Use `.endpoint("redis", 6379)` to declare a named endpoint and `.get_endpoint("redis")` to get a reference to it. The number is the **target port** on which the service listens. DCP assigns a separate loopback address and host port for local clients.
+
+| Endpoint name | Fixed target port for a process or container | DCP-assigned target port for a local process |
+| --- | --- | --- |
+| `http` | `.http_endpoint(8080)` | `.http_endpoint("PORT")` |
+| `https` | `.https_endpoint(8443)` | `.https_endpoint("HTTPS_PORT")` |
+| `sql` | `.endpoint("sql", 5432)` | `.endpoint("sql", "SQL_PORT")` |
+
+A string target names the environment variable that receives the assigned port. The process must read that variable and listen on the supplied port. Existing calls to `.listen_tcp("sql", "SQL_PORT")` also work.
+
+The HTTP and HTTPS helpers set the endpoint name to `http` or `https`, which determines the URL scheme. Other names default to `tcp`. For a custom name, use `.endpoint("admin", 8443).endpoint_scheme("admin", "https")`. The scheme controls discovery URLs and dashboard links. The service must configure TLS itself for HTTPS.
 
 ### Service discovery and references
 
-Use `.with_reference()` to pass connection details to a process, container or startup task. Use a separate [wait](#health-checks-and-startup-dependencies) when the consumer needs the service to be ready at launch. Services can reference each other without introducing a startup cycle.
+Use `.reference()` to pass connection details to a process, container or startup task. Use a separate [wait](#health-checks-and-startup-dependencies) when the consumer needs the service to be ready at launch. Services can reference each other without introducing a startup cycle.
 
 ```rust
 let api = host.add_process("api", "./api")
-    .listen_tcp("http", "PORT")
-    .with_http_health_check("/ready");
+    .http_endpoint("PORT")
+    .http_health_check("/ready");
 
 host.add_process("web", "./web")
-    .with_reference(api)
+    .reference(api)
     .wait_for(api);
 ```
 
@@ -155,13 +167,11 @@ The Host sets `services__api__http__0` on `web` to a URL such as `http://127.0.0
 
 | Consumer configuration | Environment supplied by the Host |
 | --- | --- |
-| `.with_reference(api)` or `.with_reference("api")` | One `services__api__<endpoint>__0` URL per endpoint, unless the service exports a connection string. |
-| `.with_reference(cache)` in the Redis example | Only `ConnectionStrings__cache`, read with `tanzanite::discovery::connection_string("cache")?`. A provider can export a literal or a value derived from its own endpoint. |
-| `.with_reference(cache.endpoint("redis"))` | Only `services__cache__redis__0`, even when the service exports a connection string. |
-| `.with_reference_as(cache.endpoint("redis"), "store")` | The same URL under `services__store__redis__0`. Aliases are local to the consumer. Use ASCII letters and digits with optional single `-` or `_` separators. |
-| `.env("DB_ADDR", cache.endpoint("redis").address())` | A custom key containing `host:port`. Endpoint references also provide `.host()`, `.port()` and `.url()`. Explicit `.env()` settings take precedence over generated variables. |
-
-Endpoints named `http` and `https` use the matching URL scheme. Other endpoints default to `tcp`. Set `.with_endpoint_scheme("admin", "https")` on the provider to change the URL and dashboard link. The service must configure TLS itself.
+| `.reference(api)` or `.reference("api")` | One `services__api__<endpoint>__0` URL per endpoint, unless the service exports a connection string. |
+| `.reference(cache)` in the Redis example | Only `ConnectionStrings__cache`, read with `tanzanite::discovery::connection_string("cache")?`. A provider can export a literal or a value derived from its own endpoint. |
+| `.reference(cache.get_endpoint("redis"))` | Only `services__cache__redis__0`, even when the service exports a connection string. |
+| `.reference_as(cache.get_endpoint("redis"), "store")` | The same URL under `services__store__redis__0`. Aliases are local to the consumer. Use ASCII letters and digits with optional single `-` or `_` separators. |
+| `.env("DB_ADDR", cache.get_endpoint("redis").address())` | A custom key containing `host:port`. Endpoint references also provide `.host()`, `.port()` and `.url()`. Explicit `.env()` settings take precedence over generated variables. |
 
 Local processes receive a published loopback address. Containers reach other containers at `<resource>.dev.internal:<target-port>` and local processes through a DCP tunnel at `host.tanzanite.internal:<assigned-port>`. The Host creates a shared network for the participating containers only when a container consumes an endpoint. Treat those containers as peers on the same network. The first tunnel may require an image download and build.
 
@@ -181,10 +191,11 @@ For example, suppose `./migrate` and `./api` read the database address from `DB_
 
 ```rust
 let db = host.add_process("db", "./database")
-    .tcp("sql", 5432)
-    .tcp("admin", 8081)
-    .with_http_health_check_on("admin", "/ready");
-let sql = db.endpoint("sql");
+    .endpoint("sql", 5432)
+    .endpoint("admin", 8081)
+    .endpoint_scheme("admin", "http")
+    .http_health_check_on("admin", "/ready");
+let sql = db.get_endpoint("sql");
 
 let migration = host.add_process("migrate", "./migrate")
     .env("DB_ADDR", sql.address())
@@ -193,8 +204,8 @@ let migration = host.add_process("migrate", "./migrate")
 
 host.add_process("api", "./api")
     .env("DB_ADDR", sql.address())
-    .listen_tcp("http", "PORT")
-    .with_http_health_check("/health")
+    .http_endpoint("PORT")
+    .http_health_check("/health")
     .wait_for(db)
     .wait_for_completion(migration);
 ```
@@ -203,15 +214,15 @@ Standalone tasks such as builds still run in declaration order before services. 
 
 #### Configure a check
 
-- `with_http_health_check("/health")` sends a GET to the endpoint named `http`, or to the only endpoint on the service. Use `with_http_health_check_on("admin", "/ready")` for another endpoint. HTTP 2xx responses pass. The Host skips redirects and proxies.
-- `with_tcp_health_check("sql")` periodically opens a connection to the named backend port.
-- `with_health_check(name, callback)` accepts an async callback returning `tanzanite_host::HealthStatus` or `tanzanite_host::HealthReport`. It receives the resource name and a map of backend socket addresses. Use nonblocking operations and keep credentials out of report messages.
+- `http_health_check("/health")` sends a GET to the endpoint named `http`, or to the only endpoint on the service. Use `http_health_check_on("admin", "/ready")` for another endpoint. HTTP 2xx responses pass. The Host skips redirects and proxies.
+- `tcp_health_check("sql")` periodically opens a connection to the named backend port.
+- `health_check(name, callback)` accepts an async callback returning `tanzanite_host::HealthStatus` or `tanzanite_host::HealthReport`. It receives the resource name and a map of backend socket addresses. Use nonblocking operations and keep credentials out of report messages.
 
 ```rust
 use tanzanite_host::HealthReport;
 
 host.add_process("worker", "./worker")
-    .with_health_check("index", |_| async {
+    .health_check("index", |_| async {
         if tokio::fs::try_exists("data/index.ready").await.unwrap_or(false) {
             HealthReport::healthy()
         } else {
@@ -224,15 +235,15 @@ Checks run in parallel with a two-second timeout per check. The Host repeats the
 
 ### JavaScript apps
 
-Add `tanzanite-javascript` to the Host to run a Node.js file directly or run a script from a project's `package.json`. Project paths are relative to the Host working directory. Both methods support `.listen_tcp()`, `.env()`, `.arg()`, and `.wait_for_tcp()`.
+Add `tanzanite-javascript` to the Host to run a Node.js file directly or run a script from a project's `package.json`. Project paths are relative to the Host working directory. Both methods support `.http_endpoint()`, `.https_endpoint()`, `.env()`, `.arg()`, and `.wait_for_tcp()`.
 
 ```rust
 use tanzanite_javascript::JavaScriptAppExt;
 
 host.add_node_app("api", "../api", "server.mjs")?
-    .listen_tcp("http", "PORT");
+    .http_endpoint("PORT");
 host.add_javascript_app("frontend", "../frontend", "dev")?
-    .listen_tcp("http", "PORT");
+    .http_endpoint("PORT");
 ```
 
 Both methods use `node` from `PATH`. When you run a Node.js file directly, `tanzanite ps` shows the app's PID. Package scripts use `node --run` from Node.js 22 or later, and `ps` shows the script runner's PID. If you rely on work performed by npm's `prestart` or `poststart` hooks, include it explicitly in the target script. For projects with external dependencies, install them first with the project's package manager. [Node.js script execution rules](https://nodejs.org/api/cli.html#--run)
@@ -246,10 +257,10 @@ use tanzanite_bun::{BunAppExt, BunWorkspace};
 use tanzanite_yarn::{YarnAppExt, YarnWorkspace};
 
 let web = BunWorkspace::new("../frontend").filter("@acme/web");
-host.add_bun_script("web", web, "dev")?.listen_tcp("http", "PORT");
+host.add_bun_script("web", web, "dev")?.http_endpoint("PORT");
 
 let api = YarnWorkspace::new("../backend").package("@acme/api");
-host.add_yarn_script("api", api, "start")?.listen_tcp("http", "PORT");
+host.add_yarn_script("api", api, "start")?.http_endpoint("PORT");
 ```
 
 - With **Bun**, chain `.filter()` calls to select packages by pattern. To run an installed binary, pass the package directory to `host.add_bun_exec("lint", "../frontend/packages/web", "eslint")?.arg(".")`. It uses `bun x --no-install`. [Bun workspace filters](https://bun.com/docs/pm/filter), [Bun executable options](https://bun.com/docs/pm/bunx)
@@ -263,7 +274,7 @@ Add `tanzanite-python` to the Host dependencies and import `PythonAppExt`. Use `
 use tanzanite_python::PythonAppExt;
 
 host.add_python_app("api", "../api", "server.py")?
-    .listen_tcp("http", "PORT");
+    .http_endpoint("PORT");
 host.add_python_module("jobs", "../backend", "workers.jobs")?
     .arg("--once");
 ```
@@ -292,11 +303,11 @@ let package = PnpmWorkspace::new("..").filter("@tanzanite/api");
 let python = if cfg!(windows) { "python.exe" } else { "python3" };
 let api = host.add_pnpm_exec("api", package, python)?
     .arg("server.py")
-    .listen_tcp("http", "PORT");
+    .http_endpoint("PORT");
 host.add_turbo_task("web", web, "dev")?
-    .listen_tcp("http", "PORT")
-    .with_reference(api)
-    .wait_for_tcp(api.endpoint("http"));
+    .http_endpoint("PORT")
+    .reference(api)
+    .wait_for_tcp(api.get_endpoint("http"));
 ```
 
 The standalone `build-web` task runs before both services. To let the API start during the build, save the handle returned by `add_turbo_build(...)?` as `assets` and add `.wait_for_completion(assets)` to the web service.

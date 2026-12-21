@@ -12,8 +12,8 @@ Treat the printed URL as a credential. Its fragment contains a separate dashboar
 
 ## Inspect a session
 
-- Choose a resource to see its status, endpoints, PID and dependencies. The graph shows readiness and completion waits, endpoint references and services imported with `.with_reference()` or `.with_reference_as()`. Drag to pan, use the zoom controls, and select the percentage to fit the graph.
-- Open or copy a local HTTP or HTTPS URL from the resource details. Links use the scheme set by `.with_endpoint_scheme()` when present. Other endpoints copy the address and port.
+- Choose a resource to see its status, endpoints, PID and dependencies. The graph shows readiness and completion waits, endpoint references and services imported with `.reference()` or `.reference_as()`. Drag to pan, use the zoom controls, and select the percentage to fit the graph.
+- Open or copy a local HTTP or HTTPS URL from the resource details. Links use the scheme set by `.endpoint_scheme()` when present. Other endpoints copy the address and port.
 - For services with periodic health checks, the list and graph show the latest result separately from the process state. A service can be **Running** and **Unhealthy** at the same time. Use **Filter** to select a health status, then open resource details to see the reason when available. Services without checks have no health label.
 - After the Host is ready, use **Actions** in the resource list or open a resource’s details from the list or graph. **Stop** and **Restart** affect only the selected service. **Start** brings back a stopped or exited service. Startup tasks run once and have no controls.
 - Services keep their published addresses. Other services keep running and may see connection failures while a dependency is down. Starting or restarting a container recreates it and can discard files written inside it. The dashboard asks for confirmation first.

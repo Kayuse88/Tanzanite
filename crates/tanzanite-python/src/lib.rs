@@ -12,7 +12,7 @@
 //! # fn main() -> anyhow::Result<()> {
 //! let app = ResourceBuilder::new();
 //! app.add_python_app("api", "../api", "server.py")?
-//!     .listen_tcp("http", "PORT");
+//!     .http_endpoint("PORT");
 //! let worker = PythonProject::new("../jobs").interpreter("env/bin/python");
 //! app.add_python_module("worker", worker, "jobs.worker")?.arg("--verbose");
 //! # Ok(())
@@ -243,7 +243,7 @@ mod tests {
         app.add_python_app("api", project.path(), "my server.py")
             .unwrap()
             .arg("two words")
-            .listen_tcp("http", "PORT");
+            .http_endpoint("PORT");
         app.validate().unwrap();
         let spec = &app.model().resources[0];
         let ResourceKindSpec::Process { program, cwd, args } = &spec.kind else {

@@ -116,7 +116,7 @@ impl AppModel {
             let provider = target.name.as_str();
             ensure!(
                 target.lifecycle == ResourceLifecycle::Service,
-                "with_reference on '{name}' requires a service, got startup task '{provider}'"
+                "reference on '{name}' requires a service, got startup task '{provider}'"
             );
             let alias = reference.alias.as_deref().unwrap_or(provider);
             if reference.alias.is_some() {

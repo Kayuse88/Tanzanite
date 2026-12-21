@@ -302,7 +302,7 @@ mod tests {
     fn a_late_result_from_a_previous_workload_cannot_restore_health() {
         let host = crate::Host::new();
         host.add_process("api", "server")
-            .with_health_check("warmup", |_| async { HealthStatus::Healthy });
+            .health_check("warmup", |_| async { HealthStatus::Healthy });
         let spec = &host.model().resources[0];
         let observed = Observation::default();
         let status = || observed.status(spec).unwrap();

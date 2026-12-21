@@ -21,10 +21,10 @@ async fn main() -> Result<()> {
             python,
         )?
         .arg("server.py")
-        .listen_tcp("http", "PORT");
+        .http_endpoint("PORT");
     host.add_turbo_task("web", web, "dev")?
-        .listen_tcp("http", "PORT")
-        .with_reference(api)
-        .wait_for_tcp(api.endpoint("http"));
+        .http_endpoint("PORT")
+        .reference(api)
+        .wait_for_tcp(api.get_endpoint("http"));
     host.run().await
 }

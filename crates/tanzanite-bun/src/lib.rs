@@ -6,7 +6,7 @@
 //!
 //! let app = ResourceBuilder::new();
 //! let web = BunWorkspace::new("../workspace").filter("@acme/web");
-//! app.add_bun_script("web", web, "dev")?.listen_tcp("http", "PORT");
+//! app.add_bun_script("web", web, "dev")?.http_endpoint("PORT");
 //! app.add_bun_exec("lint", "../workspace/packages/web", "eslint")?
 //!     .arg(".").run_to_completion();
 //! # Ok::<(), anyhow::Error>(())
@@ -213,7 +213,7 @@ mod tests {
             .unwrap()
             .arg("two words")
             .arg("--port")
-            .listen_tcp("http", "PORT");
+            .http_endpoint("PORT");
         app.validate().unwrap();
         let spec = &app.model().resources[0];
         let ResourceKindSpec::Process { program, args, cwd } = &spec.kind else {

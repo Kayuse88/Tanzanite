@@ -117,7 +117,7 @@ mod tests {
         let app = Host::new();
         app.add_process("web", "web")
             .env("TANZANITE_RESOURCE_NAME", "custom")
-            .listen_tcp("http", "TANZANITE_WORKSPACE");
+            .http_endpoint("TANZANITE_WORKSPACE");
         let mut model = app.model();
         configure(&mut model, None, |_| false);
         let vars = &model.resources[0].env;
@@ -140,7 +140,7 @@ mod tests {
         app.add_process("backend", "api")
             .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc");
         app.add_process("port", "test")
-            .listen_tcp("http", "OTEL_SERVICE_NAME");
+            .http_endpoint("OTEL_SERVICE_NAME");
         app.add_container("cache", "redis");
         let mut model = app.model();
         configure(&mut model, Some(ORIGIN), |_| false);

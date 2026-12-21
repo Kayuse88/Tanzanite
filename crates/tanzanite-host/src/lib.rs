@@ -26,8 +26,8 @@ use std::ops::{Deref, DerefMut};
 use anyhow::Result;
 use tanzanite::ProcessPreparation;
 pub use tanzanite::{
-    AppModel, Container, EndpointRef, EnvValue, HealthCheck, HealthCheckContext, HealthReport,
-    HealthStatus, Process, Resource, ResourceBuilder, ResourceRef, ServiceReference,
+    AppModel, Container, EndpointRef, EndpointTarget, EnvValue, HealthCheck, HealthCheckContext,
+    HealthReport, HealthStatus, Process, Resource, ResourceBuilder, ResourceRef, ServiceReference,
 };
 
 /// Declare local resources and their dependencies before building an application.
@@ -52,8 +52,8 @@ impl Host {
     /// use tanzanite_host::Host;
     ///
     /// let host = Host::new();
-    /// let api = host.add_process("api", "./api").listen_tcp("http", "PORT");
-    /// host.add_process("web", "./web").with_reference(api).wait_for(api);
+    /// let api = host.add_process("api", "./api").http_endpoint("PORT");
+    /// host.add_process("web", "./web").reference(api).wait_for(api);
     /// let app = host.build()?;
     /// assert_eq!(app.model().resources.len(), 2);
     /// # Ok::<(), anyhow::Error>(())
@@ -67,7 +67,7 @@ impl Host {
     /// let host = Host::new();
     /// let api = host.add_process("api", "./api");
     /// let app = host.build().unwrap();
-    /// api.listen_tcp("http", "PORT"); // The handle still borrows the consumed Host.
+    /// api.http_endpoint("PORT"); // The handle still borrows the consumed Host.
     /// ```
     pub fn build(self) -> Result<Application> {
         self.validate()?;
@@ -139,10 +139,8 @@ mod tests {
             .add_process_with("api", "input.manifest", async {
                 panic!("preparation polled before run")
             })
-            .listen_tcp("http", "PORT");
-        host.add_process("web", "web")
-            .with_reference(api)
-            .wait_for(api);
+            .http_endpoint("PORT");
+        host.add_process("web", "web").reference(api).wait_for(api);
         let app = host.build().unwrap();
         let [api, web] = &app.model().resources[..] else {
             panic!("expected API and web")
@@ -156,7 +154,7 @@ mod tests {
     #[test]
     fn build_rejects_an_unknown_dependency() {
         let host = Host::new();
-        host.add_process("web", "web").with_reference("missing-api");
+        host.add_process("web", "web").reference("missing-api");
         let error = host.build().unwrap_err().to_string();
         assert!(error.contains("missing-api"), "{error}");
     }

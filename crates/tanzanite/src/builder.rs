@@ -180,7 +180,7 @@ pub enum Container {}
 /// A copyable handle to a resource registered with a [`ResourceBuilder`].
 ///
 /// Each configuration method updates the same declaration and returns its handle.
-/// Pass handles directly to [`Self::with_reference`], [`Self::wait_for`] or
+/// Pass handles directly to [`Self::reference`], [`Self::wait_for`] or
 /// [`Self::wait_for_completion`]. The handle borrows the builder until its last use.
 pub struct Resource<'a, K> {
     builder: &'a ResourceBuilder,
@@ -230,13 +230,9 @@ impl Resource<'_, Process> {
     }
 
     /// Publish a TCP endpoint and inject the chosen backend listening port into the process.
+    /// Equivalent to `.endpoint(name, port_env)` with a string target.
     pub fn listen_tcp(self, name: impl Into<String>, port_env: impl Into<String>) -> Self {
-        self.add_endpoint(
-            name.into(),
-            EndpointTarget::Dynamic {
-                port_env: port_env.into(),
-            },
-        )
+        self.endpoint(name, port_env.into())
     }
 
     pub fn arg(self, value: impl Into<String>) -> Self {
@@ -266,11 +262,27 @@ impl<K> Resource<'_, K> {
         self
     }
 
-    pub fn tcp(self, name: impl Into<String>, port: u16) -> Self {
-        self.add_endpoint(name.into(), EndpointTarget::Fixed(port))
-    }
-
-    fn add_endpoint(self, name: String, target: EndpointTarget) -> Self {
+    /// Publish a named TCP endpoint. Pass a fixed target port for a container
+    /// or process, or a port environment variable for a local process.
+    /// Use [`Self::get_endpoint`] to reference the endpoint from another resource.
+    ///
+    /// ```
+    /// use tanzanite::ResourceBuilder;
+    ///
+    /// let app = ResourceBuilder::new();
+    /// let cache = app.add_container("cache", "redis:7").endpoint("redis", 6379);
+    /// let redis = cache.get_endpoint("redis");
+    /// app.add_process("api", "./api")
+    ///     .http_endpoint("PORT")
+    ///     .https_endpoint("HTTPS_PORT")
+    ///     .env("CACHE_ADDR", redis.address())
+    ///     .wait_for_tcp(redis);
+    /// app.validate()?;
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn endpoint(self, name: impl Into<String>, target: impl Into<EndpointTarget>) -> Self {
+        let name = name.into();
+        let target = target.into();
         let mut draft = self.builder.draft();
         let scheme = draft.pending_schemes.remove(&(self.id, name.clone()));
         draft.model.resources[self.id.0]
@@ -283,13 +295,20 @@ impl<K> Resource<'_, K> {
         self
     }
 
+    /// Publish the `http` endpoint, e.g. `.http_endpoint(8080)` or `.http_endpoint("PORT")`.
+    pub fn http_endpoint(self, target: impl Into<EndpointTarget>) -> Self {
+        self.endpoint("http", target)
+    }
+
+    /// Publish the `https` endpoint, e.g. `.https_endpoint(8443)` or
+    /// `.https_endpoint("HTTPS_PORT")`. The service must provide TLS.
+    pub fn https_endpoint(self, target: impl Into<EndpointTarget>) -> Self {
+        self.endpoint("https", target)
+    }
+
     /// Override the URL scheme for a named endpoint, before or after declaring it.
     /// This only affects URLs. The service must implement the protocol itself.
-    pub fn with_endpoint_scheme(
-        self,
-        endpoint: impl Into<String>,
-        scheme: impl Into<String>,
-    ) -> Self {
+    pub fn endpoint_scheme(self, endpoint: impl Into<String>, scheme: impl Into<String>) -> Self {
         let endpoint = endpoint.into();
         let scheme = scheme.into();
         let mut draft = self.builder.draft();
@@ -305,7 +324,9 @@ impl<K> Resource<'_, K> {
         self
     }
 
-    pub fn endpoint(&self, name: impl Into<String>) -> EndpointRef {
+    /// Get a symbolic reference to a named endpoint. The builder validates
+    /// references when the model is finalized, so declarations may follow uses.
+    pub fn get_endpoint(&self, name: impl Into<String>) -> EndpointRef {
         EndpointRef {
             resource: self.resource_ref().name,
             endpoint: name.into(),
@@ -338,15 +359,15 @@ impl<K> Resource<'_, K> {
     ///
     /// let app = ResourceBuilder::new();
     /// let api = app.add_process("catalog-api", "server")
-    ///     .listen_tcp("http", "PORT");
-    /// app.add_container("frontend", "web").with_reference(api).wait_for(api);
+    ///     .http_endpoint("PORT");
+    /// app.add_container("frontend", "web").reference(api).wait_for(api);
     /// app.validate()?;
     /// let model = app.model();
     /// let vars = model.reference_env(&model.resources[1])?;
     /// assert!(vars.contains_key("services__catalog-api__http__0"));
     /// # Ok::<(), anyhow::Error>(())
     /// ```
-    pub fn with_reference(self, target: impl Into<ServiceReference>) -> Self {
+    pub fn reference(self, target: impl Into<ServiceReference>) -> Self {
         let reference = target.into();
         self.update(|spec| {
             if !spec.references.contains(&reference) {
@@ -357,14 +378,14 @@ impl<K> Resource<'_, K> {
 
     /// Import a reference under an alias instead of the provider name.
     /// Use ASCII letters and digits with optional single `-` or `_` separators.
-    pub fn with_reference_as(
+    pub fn reference_as(
         self,
         target: impl Into<ServiceReference>,
         alias: impl Into<String>,
     ) -> Self {
         let mut reference = target.into();
         reference.alias = Some(alias.into());
-        self.with_reference(reference)
+        self.reference(reference)
     }
 
     /// Export a literal or a value derived from this service's own endpoint.
@@ -375,17 +396,19 @@ impl<K> Resource<'_, K> {
     ///
     /// let app = ResourceBuilder::new();
     /// let db = app.add_container("db", "postgres:17");
-    /// let sql = db.tcp("sql", 5432).with_endpoint_scheme("sql", "postgres").endpoint("sql");
-    /// db.with_connection_string(sql.url());
+    /// let sql = db.endpoint("sql", 5432)
+    ///     .endpoint_scheme("sql", "postgres")
+    ///     .get_endpoint("sql");
+    /// db.connection_string(sql.url());
     /// app.add_process("migrate", "migrate")
-    ///     .run_to_completion().with_reference_as(db, "orders");
+    ///     .run_to_completion().reference_as(db, "orders");
     /// app.validate()?;
     /// let model = app.model();
     /// let vars = model.reference_env(&model.resources[1])?;
     /// assert_eq!(vars["ConnectionStrings__orders"], sql.url());
     /// # Ok::<(), anyhow::Error>(())
     /// ```
-    pub fn with_connection_string(self, value: impl Into<EnvValue>) -> Self {
+    pub fn connection_string(self, value: impl Into<EnvValue>) -> Self {
         let value = value.into();
         self.update(|spec| spec.connection_string = Some(value))
     }
@@ -409,9 +432,9 @@ impl<K> Resource<'_, K> {
     ///
     /// let app = ResourceBuilder::new();
     /// let db = app.add_process("db", "database")
-    ///     .tcp("sql", 5432).with_tcp_health_check("sql");
+    ///     .endpoint("sql", 5432).tcp_health_check("sql");
     /// let migrate = app.add_process("migrate", "migrate")
-    ///     .env("DB_ADDR", db.endpoint("sql").address()).wait_for(db)
+    ///     .env("DB_ADDR", db.get_endpoint("sql").address()).wait_for(db)
     ///     .run_to_completion();
     /// app.add_process("api", "api").wait_for_completion(migrate);
     /// app.validate()?;
@@ -423,7 +446,7 @@ impl<K> Resource<'_, K> {
     }
 
     /// Check an HTTP path on the endpoint named `http` or the service's only endpoint.
-    pub fn with_http_health_check(self, path: impl Into<String>) -> Self {
+    pub fn http_health_check(self, path: impl Into<String>) -> Self {
         self.add_health_check(HealthCheck::Http {
             endpoint: None,
             path: path.into(),
@@ -431,7 +454,7 @@ impl<K> Resource<'_, K> {
     }
 
     /// Check an HTTP path on a specific endpoint of this service.
-    pub fn with_http_health_check_on(
+    pub fn http_health_check_on(
         self,
         endpoint: impl Into<String>,
         path: impl Into<String>,
@@ -443,7 +466,7 @@ impl<K> Resource<'_, K> {
     }
 
     /// Check that the service accepts connections on the named TCP endpoint.
-    pub fn with_tcp_health_check(self, endpoint: impl Into<String>) -> Self {
+    pub fn tcp_health_check(self, endpoint: impl Into<String>) -> Self {
         self.add_health_check(HealthCheck::Tcp {
             endpoint: endpoint.into(),
         })
@@ -451,7 +474,7 @@ impl<K> Resource<'_, K> {
 
     /// Register an asynchronous service check returning a [`HealthReport`] or
     /// [`crate::HealthStatus`]. The Host supplies current backend addresses on each call.
-    pub fn with_health_check<F, Fut>(self, name: impl Into<String>, check: F) -> Self
+    pub fn health_check<F, Fut>(self, name: impl Into<String>, check: F) -> Self
     where
         F: Fn(HealthCheckContext) -> Fut + Send + Sync + 'static,
         Fut: Future + Send + 'static,
@@ -549,7 +572,8 @@ fn validate(model: &AppModel) -> Result<()> {
             if let EndpointTarget::Dynamic { port_env } = &ep.target {
                 ensure!(
                     matches!(resource.kind, ResourceKindSpec::Process { .. }),
-                    "dynamic serving ports require a process resource"
+                    "container endpoint '{name}.{}' requires a fixed target port",
+                    ep.name
                 );
                 let mut chars = port_env.bytes();
                 ensure!(
@@ -669,17 +693,17 @@ mod tests {
         let app = ResourceBuilder::new();
         let api = app
             .add_process("api", "server")
-            .with_endpoint_scheme("admin", "https");
+            .endpoint_scheme("admin", "https");
         let same_api = api;
         let before = app.model();
 
         for index in 0..32 {
             app.add_process(format!("worker-{index}"), "worker")
-                .with_reference(api)
+                .reference(api)
                 .wait_for(api);
         }
         same_api.listen_tcp("admin", "PORT");
-        api.with_tcp_health_check("admin");
+        api.tcp_health_check("admin");
         app.validate().unwrap();
 
         assert_eq!(before.resources.len(), 1);
@@ -701,17 +725,17 @@ mod tests {
     #[test]
     fn borrowed_handles_and_owned_names_remain_interchangeable() {
         let app = ResourceBuilder::new();
-        let db = app.add_container("db", "postgres").tcp("sql", 5432);
+        let db = app.add_container("db", "postgres").endpoint("sql", 5432);
         let borrowed = &db;
         let owned = db.resource_ref();
         let migration = app
             .add_process("migration", "migrate")
-            .with_reference(borrowed)
-            .with_reference(&owned)
+            .reference(borrowed)
+            .reference(&owned)
             .wait_for(borrowed)
             .run_to_completion();
         app.add_process("api", "api")
-            .with_reference_as(db, "store")
+            .reference_as(db, "store")
             .wait_for_completion(migration);
         app.validate().unwrap();
         let model = app.model();
@@ -726,7 +750,7 @@ mod tests {
         );
         assert_eq!(
             model.reference_env(&model.resources[2]).unwrap()["services__store__sql__0"],
-            db.endpoint("sql").url()
+            db.get_endpoint("sql").url()
         );
     }
 
@@ -734,10 +758,10 @@ mod tests {
     fn address_references_do_not_impose_startup_order() {
         let app = ResourceBuilder::new();
         app.add_process("first", "a")
-            .tcp("web", 4000)
+            .endpoint("web", 4000)
             .env("OTHER", endpoint("second", "web").address());
         app.add_process("second", "b")
-            .tcp("web", 4001)
+            .endpoint("web", 4001)
             .wait_for_tcp(endpoint("first", "web"))
             .env("OTHER", endpoint("first", "web").address());
         app.validate().unwrap();
@@ -765,9 +789,9 @@ mod tests {
         let app = ResourceBuilder::new();
         let db = app
             .add_container("db", "postgres")
-            .tcp("sql", 5432)
-            .with_tcp_health_check("sql")
-            .endpoint("sql");
+            .endpoint("sql", 5432)
+            .tcp_health_check("sql")
+            .get_endpoint("sql");
         let migrate = app
             .add_process("migrate", "migrate")
             .env("DB_ADDR", db.address())
@@ -797,8 +821,8 @@ mod tests {
         let app = ResourceBuilder::new();
         let api = app
             .add_process("api", "server")
-            .listen_tcp("http", "PORT")
-            .endpoint("http");
+            .http_endpoint("PORT")
+            .get_endpoint("http");
         app.add_process("config", "write")
             .env("API", api.address())
             .run_to_completion();
@@ -817,8 +841,8 @@ mod tests {
             let task = app.add_process("build", "builder");
             task.run_to_completion();
             match case {
-                "port" => task.listen_tcp("http", "PORT"),
-                _ => task.with_health_check("custom", |_| async { HealthReport::healthy() }),
+                "port" => task.http_endpoint("PORT"),
+                _ => task.health_check("custom", |_| async { HealthReport::healthy() }),
             };
             assert!(app
                 .validate()
@@ -855,9 +879,9 @@ mod tests {
         let app = ResourceBuilder::new();
         let db = app
             .add_process("db", "database")
-            .tcp("sql", 5432)
+            .endpoint("sql", 5432)
             .wait_for("api")
-            .endpoint("sql");
+            .get_endpoint("sql");
         let migration = app
             .add_process("migration", "migrate")
             .run_to_completion()
@@ -875,10 +899,10 @@ mod tests {
     fn rejects_wait_cycles_before_start() {
         let app = ResourceBuilder::new();
         app.add_process("first", "a")
-            .tcp("web", 4000)
+            .endpoint("web", 4000)
             .wait_for_tcp(endpoint("second", "web"));
         app.add_process("second", "b")
-            .tcp("web", 4001)
+            .endpoint("web", 4001)
             .wait_for_tcp(endpoint("first", "web"));
         assert!(app.validate().unwrap_err().to_string().contains("cyclic"));
     }
@@ -886,8 +910,8 @@ mod tests {
     #[test]
     fn rejects_colliding_names_and_unresolved_endpoints() {
         let app = ResourceBuilder::new();
-        app.add_process("foo", "a").tcp("bar-http", 4000);
-        app.add_process("foo-bar", "b").tcp("http", 4001);
+        app.add_process("foo", "a").endpoint("bar-http", 4000);
+        app.add_process("foo-bar", "b").http_endpoint(4001);
         assert!(app
             .validate()
             .unwrap_err()
@@ -904,15 +928,65 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_references_can_precede_fixed_and_dynamic_declarations() {
+        let app = ResourceBuilder::new();
+        let api = app.add_process("api", "server");
+        let secure = api.get_endpoint("https");
+        app.add_process("client", "client").reference(&secure);
+        api.http_endpoint("HTTP_PORT")
+            .https_endpoint("HTTPS_PORT".to_owned())
+            .endpoint("admin", 9000);
+        app.validate().unwrap();
+        let model = app.model();
+        let endpoints = &model.resources[0].endpoints;
+        assert_eq!(endpoints.len(), 3);
+        for (ep, scheme, env) in [
+            (&endpoints[0], "http", "HTTP_PORT"),
+            (&endpoints[1], "https", "HTTPS_PORT"),
+        ] {
+            assert_eq!(ep.name, scheme);
+            assert_eq!(ep.scheme(), scheme);
+            assert_eq!(
+                ep.target,
+                EndpointTarget::Dynamic {
+                    port_env: env.into()
+                }
+            );
+        }
+        assert_eq!(endpoints[2].target, EndpointTarget::Fixed(9000));
+        assert_eq!(
+            model.reference_env(&model.resources[1]).unwrap(),
+            BTreeMap::from([("services__api__https__0".into(), secure.url())])
+        );
+    }
+
+    #[test]
+    fn web_endpoints_share_target_and_name_validation() {
+        let app = ResourceBuilder::new();
+        app.add_container("web", "web").https_endpoint("PORT");
+        let error = app.validate().unwrap_err().to_string();
+        assert!(error.contains("web.https") && error.contains("fixed target port"));
+
+        let app = ResourceBuilder::new();
+        app.add_process("web", "web").http_endpoint(0);
+        assert!(app.validate().unwrap_err().to_string().contains("web.http"));
+
+        let app = ResourceBuilder::new();
+        app.add_process("web", "web")
+            .endpoint("https", 443)
+            .https_endpoint("HTTPS_PORT");
+        assert!(app
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("web-https"));
+    }
+
+    #[test]
     fn validates_dynamic_listening_ports() {
         let app = ResourceBuilder::new();
         app.add_process("api", "server")
-            .listen_tcp("http", "HTTP_PORT");
-        app.validate().unwrap();
-
-        let app = ResourceBuilder::new();
-        app.add_process("api", "server")
-            .listen_tcp("http", "PORT")
+            .http_endpoint("PORT")
             .env("PORT", "9000");
         assert!(app
             .validate()
@@ -922,7 +996,7 @@ mod tests {
 
         let app = ResourceBuilder::new();
         app.add_process("api", "server")
-            .listen_tcp("http", "PORT")
+            .http_endpoint("PORT")
             .listen_tcp("admin", "PORT");
         assert!(app
             .validate()
@@ -931,8 +1005,7 @@ mod tests {
             .contains("already assigned"));
 
         let app = ResourceBuilder::new();
-        app.add_process("api", "server")
-            .listen_tcp("http", "BAD-NAME");
+        app.add_process("api", "server").http_endpoint("BAD-NAME");
         assert!(app
             .validate()
             .unwrap_err()
@@ -945,8 +1018,8 @@ mod tests {
         let app = ResourceBuilder::new();
         let addr = app
             .add_process("host", "a")
-            .tcp("http", 4000)
-            .endpoint("http");
+            .http_endpoint(4000)
+            .get_endpoint("http");
         app.add_container("client", "busybox")
             .env("ADDR", addr.address())
             .env("URL", addr.url())

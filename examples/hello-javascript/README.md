@@ -22,5 +22,5 @@ To launch the same server directly from its entry point, change the registration
 
 ```rust
 host.add_node_app("web", "web", "server.mjs")?
-    .listen_tcp("http", "PORT");
+    .http_endpoint("PORT");
 ```

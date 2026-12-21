@@ -24,5 +24,5 @@ To run the server **as a module**, change the registration in `src/main.rs` as s
 
 ```rust
 host.add_python_module("web", "web", "server")?
-    .listen_tcp("http", "PORT");
+    .http_endpoint("PORT");
 ```

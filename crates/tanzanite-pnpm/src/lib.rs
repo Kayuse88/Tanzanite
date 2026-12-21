@@ -9,7 +9,7 @@
 //!
 //! let app = ResourceBuilder::new();
 //! let api = PnpmWorkspace::new("../workspace").filter("@acme/api");
-//! app.add_pnpm_script("api", api, "dev")?.listen_tcp("http", "PORT");
+//! app.add_pnpm_script("api", api, "dev")?.http_endpoint("PORT");
 //! app.add_pnpm_exec("jobs", "../workspace", "jobs")?.arg("--watch");
 //! # Ok::<(), anyhow::Error>(())
 //! ```
@@ -215,7 +215,7 @@ mod tests {
         .unwrap()
         .arg("--port")
         .arg("two words")
-        .listen_tcp("http", "PORT");
+        .http_endpoint("PORT");
         host.validate().unwrap();
         let resource = &host.model().resources[0];
         let ResourceKindSpec::Process { program, args, cwd } = &resource.kind else {
