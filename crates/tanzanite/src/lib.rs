@@ -22,12 +22,15 @@ mod builder;
 pub mod cache;
 #[cfg(feature = "cargo")]
 pub mod cargo;
+pub mod discovery;
 mod health;
+mod reference;
 mod session;
 pub use builder::{
     service_name, Container, Process, ProcessPreparation, Resource, ResourceBuilder,
 };
 pub use health::{HealthCheck, HealthCheckContext, HealthReport, HealthStatus};
+pub use reference::ServiceReference;
 pub use session::{host_path, runtime_dir, sessions_dir};
 
 #[derive(Clone, Debug, Default)]
@@ -41,6 +44,7 @@ impl AppModel {
     pub fn is_pre_start_task(&self, task: &ResourceSpec) -> bool {
         task.lifecycle == ResourceLifecycle::StartupTask
             && task.wait_dependencies().next().is_none()
+            && task.references.is_empty()
             && task.env.values().all(|v| matches!(v, EnvValue::Literal(_)))
             && !self.resources.iter().any(|r| {
                 r.wait_for_completion
@@ -57,6 +61,10 @@ pub struct ResourceSpec {
     pub lifecycle: ResourceLifecycle,
     pub endpoints: Vec<EndpointSpec>,
     pub env: BTreeMap<String, EnvValue>,
+    /// Configuration imported from other services, independent of readiness waits.
+    pub references: Vec<ServiceReference>,
+    /// Value exported to consumers of this service in place of its endpoint URLs.
+    pub connection_string: Option<EnvValue>,
     /// Endpoints that must accept TCP connections before launch.
     pub wait_for: Vec<EndpointRef>,
     pub wait_for_ready: Vec<ResourceRef>,
@@ -99,6 +107,19 @@ pub enum ResourceKindSpec {
 pub struct EndpointSpec {
     pub name: String,
     pub target: EndpointTarget,
+    /// Optional override. Use [`Self::scheme`] to include the inferred default.
+    pub scheme: Option<String>,
+}
+
+impl EndpointSpec {
+    /// URL scheme for service discovery. Only `http` and `https` infer a web scheme.
+    pub fn scheme(&self) -> &str {
+        self.scheme.as_deref().unwrap_or(match self.name.as_str() {
+            "http" => "http",
+            "https" => "https",
+            _ => "tcp",
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -114,8 +135,24 @@ pub struct EndpointRef {
 }
 
 impl EndpointRef {
+    /// The address visible to the consumer, including the port.
     pub fn address(&self) -> EnvValue {
         EnvValue::Address(self.clone())
+    }
+
+    /// The endpoint URL, including its [scheme](EndpointSpec::scheme) and port.
+    pub fn url(&self) -> EnvValue {
+        EnvValue::Url(self.clone())
+    }
+
+    /// The hostname or IP address visible to the consumer, without a port.
+    pub fn host(&self) -> EnvValue {
+        EnvValue::Host(self.clone())
+    }
+
+    /// The port number visible to the consumer.
+    pub fn port(&self) -> EnvValue {
+        EnvValue::Port(self.clone())
     }
 }
 
@@ -155,10 +192,23 @@ impl From<&EndpointRef> for ResourceRef {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EnvValue {
     Literal(String),
     Address(EndpointRef),
+    Url(EndpointRef),
+    Host(EndpointRef),
+    Port(EndpointRef),
+}
+
+impl EnvValue {
+    /// The endpoint needed to resolve this value, if any.
+    pub fn endpoint(&self) -> Option<&EndpointRef> {
+        match self {
+            Self::Literal(_) => None,
+            Self::Address(e) | Self::Url(e) | Self::Host(e) | Self::Port(e) => Some(e),
+        }
+    }
 }
 
 impl From<String> for EnvValue {

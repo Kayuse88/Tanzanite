@@ -1,13 +1,21 @@
 <script lang="ts">
   import { ArrowUpRight, Check, Copy } from '@lucide/svelte';
   import { endpointUrl } from './model';
+  import type { Resource } from './types';
   let {
     name,
     address,
+    schemes,
     demo,
     full = false
-  }: { name: string; address: string; demo: boolean; full?: boolean } = $props();
-  let href = $derived(endpointUrl(name, address));
+  }: {
+    name: string;
+    address: string;
+    schemes?: Resource['endpoint_schemes'];
+    demo: boolean;
+    full?: boolean;
+  } = $props();
+  let href = $derived(endpointUrl(name, address, schemes));
   let copied = $state(false);
   async function copy() {
     await navigator.clipboard.writeText(href || address);

@@ -1,6 +1,7 @@
 //! Local Microsoft Developer Control Plane adapter.
 mod bootstrap;
 mod client;
+pub(crate) mod network;
 #[cfg(test)]
 mod pinned_dcp;
 mod session;

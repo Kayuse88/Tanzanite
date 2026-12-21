@@ -6,7 +6,7 @@
     "dev": {
       "persistent": true,
       "cache": false,
-      "passThroughEnv": ["PORT", "API_ADDR"]
+      "passThroughEnv": ["PORT", "services__api__http__0"]
     }
   }
 }

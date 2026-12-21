@@ -9,7 +9,7 @@ use anyhow::{bail, ensure, Context, Result};
 
 use crate::{
     AppModel, EndpointRef, EndpointSpec, EndpointTarget, EnvValue, HealthCheck, HealthCheckContext,
-    HealthReport, ResourceKindSpec, ResourceLifecycle, ResourceRef, ResourceSpec,
+    HealthReport, ResourceKindSpec, ResourceLifecycle, ResourceRef, ResourceSpec, ServiceReference,
 };
 
 /// A deferred process build that yields its executable path.
@@ -20,6 +20,8 @@ pub type ProcessPreparation = Pin<Box<dyn Future<Output = Result<PathBuf>> + Sen
 pub struct ResourceBuilder {
     model: AppModel,
     preparations: BTreeMap<String, ProcessPreparation>,
+    // A scheme override can precede the declaration of its endpoint.
+    pending_schemes: BTreeMap<EndpointRef, String>,
 }
 
 impl ResourceBuilder {
@@ -100,6 +102,8 @@ impl ResourceBuilder {
             lifecycle: ResourceLifecycle::Service,
             endpoints: Vec::new(),
             env: BTreeMap::new(),
+            references: Vec::new(),
+            connection_string: None,
             wait_for: Vec::new(),
             wait_for_ready: Vec::new(),
             wait_for_completion: Vec::new(),
@@ -112,6 +116,7 @@ impl ResourceBuilder {
                 .last_mut()
                 .expect("just pushed a resource"),
             marker: PhantomData,
+            pending_schemes: &mut self.pending_schemes,
         }
     }
 
@@ -120,6 +125,13 @@ impl ResourceBuilder {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(endpoint) = self.pending_schemes.keys().next() {
+            bail!(
+                "scheme override references unknown endpoint '{}.{}'",
+                endpoint.resource,
+                endpoint.endpoint
+            );
+        }
         validate(&self.model)
     }
 
@@ -135,11 +147,12 @@ pub enum Container {}
 pub struct Resource<'a, K> {
     marker: PhantomData<K>,
     spec: &'a mut ResourceSpec,
+    pending_schemes: &'a mut BTreeMap<EndpointRef, String>,
 }
 
 impl Resource<'_, Process> {
     /// Run once and stop startup on a nonzero exit. Tasks without incoming or
-    /// outgoing waits or endpoint references run in order before services start.
+    /// outgoing waits or service references run in order before services start.
     /// Other tasks can run after services become ready, for example to migrate a DB.
     pub fn run_to_completion(&mut self) -> &mut Self {
         self.spec.lifecycle = ResourceLifecycle::StartupTask;
@@ -152,13 +165,12 @@ impl Resource<'_, Process> {
         name: impl Into<String>,
         port_env: impl Into<String>,
     ) -> &mut Self {
-        self.spec.endpoints.push(EndpointSpec {
-            name: name.into(),
-            target: EndpointTarget::Dynamic {
+        self.add_endpoint(
+            name.into(),
+            EndpointTarget::Dynamic {
                 port_env: port_env.into(),
             },
-        });
-        self
+        )
     }
 
     pub fn arg(&mut self, value: impl Into<String>) -> &mut Self {
@@ -178,10 +190,38 @@ impl Resource<'_, Process> {
 
 impl<K> Resource<'_, K> {
     pub fn tcp(&mut self, name: impl Into<String>, port: u16) -> &mut Self {
+        self.add_endpoint(name.into(), EndpointTarget::Fixed(port))
+    }
+
+    fn add_endpoint(&mut self, name: String, target: EndpointTarget) -> &mut Self {
+        let endpoint = self.endpoint(&name);
         self.spec.endpoints.push(EndpointSpec {
-            name: name.into(),
-            target: EndpointTarget::Fixed(port),
+            name,
+            target,
+            scheme: self.pending_schemes.remove(&endpoint),
         });
+        self
+    }
+
+    /// Override the URL scheme for a named endpoint, before or after declaring it.
+    /// This only affects URLs. The service must implement the protocol itself.
+    pub fn with_endpoint_scheme(
+        &mut self,
+        endpoint: impl Into<String>,
+        scheme: impl Into<String>,
+    ) -> &mut Self {
+        let endpoint = self.endpoint(endpoint);
+        let scheme = scheme.into();
+        if let Some(spec) = self
+            .spec
+            .endpoints
+            .iter_mut()
+            .find(|e| e.name == endpoint.endpoint)
+        {
+            spec.scheme = Some(scheme);
+        } else {
+            self.pending_schemes.insert(endpoint, scheme);
+        }
         self
     }
 
@@ -192,13 +232,73 @@ impl<K> Resource<'_, K> {
         }
     }
 
-    /// Capture a reference for another resource to wait on.
+    /// Capture a reference for another resource to import or wait on.
     pub fn resource_ref(&self) -> ResourceRef {
         self.spec.name.clone().into()
     }
 
     pub fn env(&mut self, name: impl Into<String>, value: impl Into<EnvValue>) -> &mut Self {
         self.spec.env.insert(name.into(), value.into());
+        self
+    }
+
+    /// Import the service's connection string or all its endpoint URLs. Pass an
+    /// [`EndpointRef`] to import just that URL, even if a connection string exists.
+    /// Explicit [`Self::env`] values win. Add [`Self::wait_for`] separately for readiness.
+    ///
+    /// ```
+    /// use tanzanite::ResourceBuilder;
+    ///
+    /// let mut app = ResourceBuilder::new();
+    /// let api = app.add_process("catalog-api", "server")
+    ///     .listen_tcp("http", "PORT").resource_ref();
+    /// app.add_container("frontend", "web").with_reference(&api).wait_for(&api);
+    /// app.validate()?;
+    /// let model = app.model();
+    /// let vars = model.reference_env(&model.resources[1])?;
+    /// assert!(vars.contains_key("services__catalog-api__http__0"));
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn with_reference(&mut self, target: impl Into<ServiceReference>) -> &mut Self {
+        let reference = target.into();
+        if !self.spec.references.contains(&reference) {
+            self.spec.references.push(reference);
+        }
+        self
+    }
+
+    /// Import a reference under an alias instead of the provider name.
+    /// Use ASCII letters and digits with optional single `-` or `_` separators.
+    pub fn with_reference_as(
+        &mut self,
+        target: impl Into<ServiceReference>,
+        alias: impl Into<String>,
+    ) -> &mut Self {
+        let mut reference = target.into();
+        reference.alias = Some(alias.into());
+        self.with_reference(reference)
+    }
+
+    /// Export a literal or a value derived from this service's own endpoint.
+    /// Consumers referencing the whole service receive `ConnectionStrings__<name>`.
+    ///
+    /// ```
+    /// use tanzanite::ResourceBuilder;
+    ///
+    /// let mut app = ResourceBuilder::new();
+    /// let mut db = app.add_container("db", "postgres:17");
+    /// let sql = db.tcp("sql", 5432).with_endpoint_scheme("sql", "postgres").endpoint("sql");
+    /// db.with_connection_string(sql.url());
+    /// app.add_process("migrate", "migrate")
+    ///     .run_to_completion().with_reference_as("db", "orders");
+    /// app.validate()?;
+    /// let model = app.model();
+    /// let vars = model.reference_env(&model.resources[1])?;
+    /// assert_eq!(vars["ConnectionStrings__orders"], sql.url());
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn with_connection_string(&mut self, value: impl Into<EnvValue>) -> &mut Self {
+        self.spec.connection_string = Some(value.into());
         self
     }
 
@@ -299,7 +399,13 @@ fn valid_name(value: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-fn env_key(name: &str) -> String {
+fn valid_scheme(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && bytes.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+}
+
+pub(super) fn env_key(name: &str) -> String {
     if cfg!(windows) {
         name.to_ascii_uppercase()
     } else {
@@ -323,8 +429,9 @@ fn validate(model: &AppModel) -> Result<()> {
         );
         if resource.lifecycle == ResourceLifecycle::StartupTask {
             ensure!(
-                resource.endpoints.is_empty() && resource.health_checks.is_empty(),
-                "startup task '{name}' cannot publish endpoints or have health checks"
+                resource.endpoints.is_empty() && resource.health_checks.is_empty()
+                    && resource.connection_string.is_none(),
+                "startup task '{name}' cannot publish endpoints, connection strings or health checks"
             );
         }
         match &resource.kind {
@@ -345,6 +452,11 @@ fn validate(model: &AppModel) -> Result<()> {
             ensure!(
                 valid_name(&ep.name) && !matches!(ep.target, EndpointTarget::Fixed(0)),
                 "invalid TCP endpoint '{name}.{}'",
+                ep.name
+            );
+            ensure!(
+                valid_scheme(ep.scheme()),
+                "invalid URL scheme for endpoint '{name}.{}'",
                 ep.name
             );
             if let EndpointTarget::Dynamic { port_env } = &ep.target {
@@ -377,8 +489,10 @@ fn validate(model: &AppModel) -> Result<()> {
         for check in &resource.health_checks {
             check.validate(resource)?;
         }
+        resource.validate_connection_string()?;
     }
     for resource in &model.resources {
+        model.reference_env(resource)?;
         for (references, required, method, target) in [
             (
                 &resource.wait_for_ready,
@@ -411,10 +525,7 @@ fn validate(model: &AppModel) -> Result<()> {
         for reference in resource
             .wait_for
             .iter()
-            .chain(resource.env.values().filter_map(|v| match v {
-                EnvValue::Address(r) => Some(r),
-                _ => None,
-            }))
+            .chain(resource.env.values().filter_map(EnvValue::endpoint))
         {
             let endpoint = resources
                 .get(reference.resource.as_str())
@@ -431,14 +542,6 @@ fn validate(model: &AppModel) -> Result<()> {
                 reference.resource,
                 reference.endpoint
             );
-        }
-        if matches!(resource.kind, ResourceKindSpec::Container { .. })
-            && resource
-                .env
-                .values()
-                .any(|v| matches!(v, EnvValue::Address(_)))
-        {
-            bail!("container '{}' cannot consume a host-loopback endpoint address; endpoint environment references currently support process consumers", resource.name);
         }
     }
     // An address reference can be resolved as soon as a Service exists. Only explicit
@@ -689,18 +792,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_host_address_in_container_environment() {
+    fn containers_accept_endpoint_values_for_host_services() {
         let mut app = ResourceBuilder::new();
         let addr = app
             .add_process("host", "a")
             .tcp("http", 4000)
             .endpoint("http");
         app.add_container("client", "busybox")
-            .env("ADDR", addr.address());
-        assert!(app
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("host-loopback"));
+            .env("ADDR", addr.address())
+            .env("URL", addr.url())
+            .env("HOST", addr.host())
+            .env("PORT", addr.port());
+        app.validate().unwrap();
     }
 }

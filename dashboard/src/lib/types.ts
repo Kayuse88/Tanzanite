@@ -11,6 +11,7 @@ export interface Resource {
   generation?: number;
   pid: number | null;
   endpoints: Record<string, string>;
+  endpoint_schemes?: Record<string, string>;
   message: string | null;
   dependencies?: string[];
   command?: string;

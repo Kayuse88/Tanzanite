@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 
 const message = await readFile("dist/message.txt", "utf8");
-const api = new URL(`http://${process.env.API_ADDR}`);
+const api = new URL(process.env.services__api__http__0);
 
 createServer(async (_request, response) => {
   try {

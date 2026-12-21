@@ -101,15 +101,16 @@ use tanzanite_rust::RustAppExt;
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut host = Host::new();
-    let redis = host
-        .add_container("cache", "redis:7")
+    let mut cache = host.add_container("cache", "redis:7");
+    let redis = cache
         .tcp("redis", 6379)
         .with_tcp_health_check("redis")
         .endpoint("redis");
+    let cache = cache.with_connection_string(redis.address()).resource_ref();
     host.add_rust_app("api", "../api/Cargo.toml")
         .listen_tcp("http", "PORT")
-        .env("REDIS_ADDR", redis.address())
-        .wait_for(redis)
+        .with_reference(&cache)
+        .wait_for(cache)
         .with_http_health_check("/ping");
     host.run().await
 }
@@ -119,7 +120,36 @@ With Docker or Podman running, launch this example using `tanzanite run --manife
 
 `tanzanite run` builds and launches the Host. Before starting DCP, the Host builds the projects registered with `add_rust_app()`. DCP launches the executable reported by Cargo directly, so `tanzanite ps` shows the service process PID. The Host resolves manifest paths relative to its working directory. By default, each service runs in the directory containing its manifest. To select a workspace member or binary, use an expression such as `host.add_rust_app("jobs", tanzanite_rust::RustApp::new("../Cargo.toml").package("backend").bin("worker"))`.
 
-The number in `.tcp(name, port)` is the **target port** on which the service listens. DCP assigns a separate loopback address and host port for clients. When you use `.listen_tcp("http", "PORT")` for a local process, DCP also assigns its listening port and passes it to the process as `PORT`. The call `.env(key, endpoint.address())` passes the address once it is available. The call `.wait_for_tcp(endpoint)` delays process registration until the backend accepts TCP connections. Currently, only host processes can receive endpoint address references through environment variables. You can pass `OTEL_SERVICE_NAME` and `OTEL_EXPORTER_OTLP_ENDPOINT` to instrumented services through the same `.env()` API.
+The number in `.tcp(name, port)` is the **target port** on which the service listens. DCP assigns a separate loopback address and host port for clients. When you use `.listen_tcp("http", "PORT")` for a local process, DCP also assigns its listening port and passes it to the process as `PORT`.
+
+### Service discovery and references
+
+Use `.with_reference()` to pass connection details to a process, container or startup task. Use a separate [wait](#health-checks-and-startup-dependencies) when the consumer needs the service to be ready at launch. Services can reference each other without introducing a startup cycle.
+
+```rust
+let api = host.add_process("api", "./api")
+    .listen_tcp("http", "PORT")
+    .with_http_health_check("/ready")
+    .resource_ref();
+
+host.add_process("web", "./web")
+    .with_reference(&api)
+    .wait_for(api);
+```
+
+The Host sets `services__api__http__0` on `web` to a URL such as `http://127.0.0.1:50123`. A Rust client with the `tanzanite` crate can read it with `tanzanite::discovery::service_url("api", "http")?`. The [Node.js example](examples/monorepo) uses `process.env.services__api__http__0`. The published address stays the same across service restarts within the run.
+
+| Consumer configuration | Environment supplied by the Host |
+| --- | --- |
+| `.with_reference("api")` or `.with_reference(&api)` | One `services__api__<endpoint>__0` URL per endpoint, unless the service exports a connection string. |
+| `.with_reference(&cache)` in the Redis example | Only `ConnectionStrings__cache`, read with `tanzanite::discovery::connection_string("cache")?`. A provider can export a literal or a value derived from its own endpoint. |
+| `.with_reference(&redis)` for the Redis endpoint | Only `services__cache__redis__0`, even when the service exports a connection string. |
+| `.with_reference_as(&redis, "store")` | The same URL under `services__store__redis__0`. Aliases are local to the consumer. Use ASCII letters and digits with optional single `-` or `_` separators. |
+| `.env("DB_ADDR", redis.address())` | A custom key containing `host:port`. Endpoint references also provide `.host()`, `.port()` and `.url()`. Explicit `.env()` settings take precedence over generated variables. |
+
+Endpoints named `http` and `https` use the matching URL scheme. Other endpoints default to `tcp`. Set `.with_endpoint_scheme("admin", "https")` on the provider to change the URL and dashboard link. The service must configure TLS itself.
+
+Local processes receive a published loopback address. Containers reach other containers at `<resource>.dev.internal:<target-port>` and local processes through a DCP tunnel at `host.tanzanite.internal:<assigned-port>`. The Host creates a shared network for the participating containers only when a container consumes an endpoint. Treat those containers as peers on the same network. The first tunnel may require an image download and build.
 
 ### Health checks and startup dependencies
 
@@ -357,7 +387,8 @@ Packaged releases work with the default settings. You can use the following sett
 | `TANZANITE_DCP_AUTO_INSTALL` | Set to `0` to prevent downloading DCP on a cache miss. Defaults to `1`. |
 | `TANZANITE_CACHE_DIR` | Overrides the user-specific cache directory for the bundled DCP and the Host’s verified NuGet package. Defaults to `~/Library/Caches/tanzanite` on macOS, `$XDG_CACHE_HOME/tanzanite` or `~/.cache/tanzanite` on Linux, and `%LOCALAPPDATA%\tanzanite` on Windows. |
 | `TANZANITE_RUNTIME_DIR` | Sets the user-specific absolute path for session registration files for running Hosts. |
-| `TANZANITE_RESOURCE_TIMEOUT_SECS` | Sets the timeout for each service or dependency-linked task, including waits, and each resource command. Defaults to 120 seconds. Standalone pre-start tasks have no time limit. |
+| `TANZANITE_RESOURCE_TIMEOUT_SECS` | Sets the timeout for network setup, each service or dependency-linked task including waits, and each resource command. Defaults to 120 seconds per operation. Standalone pre-start tasks have no time limit. |
+| `TANZANITE_TUNNEL_BASE_IMAGE` | Overrides the base image DCP uses to build its container-to-host tunnel client. Leave unset to use the DCP default. |
 | `TANZANITE_DASHBOARD` | Set to `0` to disable the dashboard and its OTLP receiver. Defaults to `1`. |
 | `TANZANITE_DASHBOARD_OPEN` | Set to `0` to suppress the browser or `1` to force it open. Unset uses [local dashboard defaults](#local-dashboard). CLI flags override environment settings. |
 
@@ -377,12 +408,13 @@ TANZANITE_DCP_PATH=/absolute/path/to/dcp TANZANITE_TEST_TURBO=/absolute/path/to/
   cargo test --locked -p tanzanite-cli --test pnpm_install -- --ignored
 ```
 
-The Redis integration test needs a running container engine with `redis:7` already pulled. Set `TANZANITE_TEST_ENGINE` to the engine DCP is using so the test can inspect the image and check container cleanup. For Docker Desktop, run the following commands.
+The Redis and container discovery tests need a running container engine with `redis:7` already pulled. Set `TANZANITE_TEST_ENGINE` to the engine DCP is using so the tests can inspect the containers. The discovery test also builds a DCP tunnel client. For an offline build set `TANZANITE_TUNNEL_BASE_IMAGE=redis:7` to reuse the local image. For Docker Desktop, run the following commands.
 
 ```sh
 docker pull redis:7
 TANZANITE_TEST_CLI="$PWD/target/tanzanite-bin/tanzanite" TANZANITE_TEST_ENGINE=docker \
   cargo test --locked -p tanzanite-cli --test redis_e2e -- --ignored
+TANZANITE_TEST_ENGINE=docker cargo test --locked -p tanzanite-host --test container_discovery -- --ignored
 ```
 
 Run the local DCP integration tests for process cleanup, startup tasks, environment injection and dashboard lifecycle.
@@ -390,6 +422,7 @@ Run the local DCP integration tests for process cleanup, startup tasks, environm
 ```sh
 cargo test --locked -p tanzanite-host --lib dcp::pinned_dcp -- --ignored
 cargo test --locked -p tanzanite-host --test startup_tasks --test environment --test health_dependencies -- --ignored
+cargo test --locked -p tanzanite-host --test discovery -- --ignored
 cargo test --locked -p tanzanite-cli --test dashboard -- --ignored
 ```
 

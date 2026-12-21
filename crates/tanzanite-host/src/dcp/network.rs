@@ -1,0 +1,121 @@
+//! Private DCP network for containers that exchange endpoint references.
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use tokio::time::sleep;
+use uuid::Uuid;
+
+use super::{DcpClient, Kind};
+
+pub(crate) const NETWORK: &str = "tanzanite";
+pub(crate) const HOST_ALIAS: &str = "host.tanzanite.internal";
+const PROXY: &str = "tanzanite-host";
+
+pub(crate) fn alias(resource: &str) -> String {
+    format!("{resource}.dev.internal")
+}
+
+impl DcpClient {
+    pub(crate) async fn create_network(&self, run_id: Uuid) -> Result<()> {
+        self.create(
+            Kind::Network,
+            NETWORK,
+            &[],
+            json!({
+                "networkName": format!("tanzanite-{run_id}"), "ipv6": false
+            }),
+        )
+        .await?;
+        self.wait_running(Kind::Network, NETWORK).await?;
+        Ok(())
+    }
+
+    async fn wait_running(&self, kind: Kind, name: &str) -> Result<Value> {
+        loop {
+            let object = self
+                .get(kind, name)
+                .await?
+                .with_context(|| format!("DCP {kind:?} '{name}' disappeared"))?;
+            let status = &object["status"];
+            match status["state"].as_str() {
+                Some("Running") => return Ok(object),
+                Some("Failed" | "FailedToStart" | "NotFound" | "Removed") => {
+                    bail!(
+                        "DCP {kind:?} '{name}' failed: {}",
+                        status["message"].as_str().unwrap_or("unknown error")
+                    )
+                }
+                _ => sleep(Duration::from_millis(200)).await,
+            }
+        }
+    }
+
+    /// A single proxy multiplexes all referenced host services. Each target
+    /// has its own proxyless client Service and DCP-assigned network port.
+    pub(crate) async fn create_tunnels(
+        &self,
+        servers: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, u16>> {
+        let mut tunnels = Vec::new();
+        let mut clients = BTreeMap::new();
+        for server in servers {
+            let client = format!("tunnel-{}", Uuid::new_v4().simple());
+            self.create(
+                Kind::Service,
+                &client,
+                &[],
+                json!({
+                    "addressAllocationMode":"Proxyless", "protocol":"TCP"
+                }),
+            )
+            .await?;
+            tunnels.push(json!({
+                "name":client,
+                "serverServiceNamespace":"", "serverServiceName":server,
+                "clientServiceNamespace":"", "clientServiceName":client
+            }));
+            clients.insert(client, server);
+        }
+        let mut spec = json!({
+            "containerNetworkName":NETWORK, "aliases":[HOST_ALIAS], "tunnels":tunnels
+        });
+        if let Ok(image) = std::env::var("TANZANITE_TUNNEL_BASE_IMAGE") {
+            spec["baseImage"] = json!(image);
+        }
+        self.create(Kind::Tunnel, PROXY, &[], spec).await?;
+        loop {
+            let proxy = self.wait_running(Kind::Tunnel, PROXY).await?;
+            let mut ports = BTreeMap::new();
+            for status in proxy["status"]["tunnelStatuses"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let Some(server) = status["name"].as_str().and_then(|n| clients.get(n)) else {
+                    continue;
+                };
+                match status["state"].as_str() {
+                    Some("Ready") => {
+                        let port = status["clientProxyPort"]
+                            .as_u64()
+                            .and_then(|p| u16::try_from(p).ok())
+                            .filter(|p| *p != 0)
+                            .context("invalid DCP tunnel port")?;
+                        ports.insert((*server).clone(), port);
+                    }
+                    Some("Failed") => bail!(
+                        "DCP tunnel to '{server}' failed: {}",
+                        status["errorMessage"].as_str().unwrap_or("unknown error")
+                    ),
+                    _ => {}
+                }
+            }
+            if ports.len() == clients.len() {
+                return Ok(ports);
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+}

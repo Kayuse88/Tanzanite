@@ -9,8 +9,8 @@ use crate::dcp::{DcpClient, DcpSession, DcpStartCancelled, Kind};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::{future, stream, TryStreamExt};
 use tanzanite::{
-    AppModel, EndpointTarget, EnvValue, HealthStatus, ResourceKindSpec, ResourceLifecycle,
-    ResourceSpec, ResourceStatus, SessionDescriptor,
+    AppModel, EndpointTarget, HealthStatus, ResourceKindSpec, ResourceLifecycle, ResourceSpec,
+    ResourceStatus, SessionDescriptor,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::control::{router, Action, Api, Controls, Registration};
 use crate::dashboard::Dashboard;
+use crate::discovery::Discovery;
 use crate::observe::{kind, terminal, Observation};
 use crate::Host;
 use tanzanite::service_name;
@@ -128,7 +129,7 @@ pub(crate) async fn run(app: Host) -> Result<()> {
             biased;
             _ = stop.cancelled() => Ok(()),
             result = dashboard_server => result,
-            result = run_resources(&api, &current, deadline) => result,
+            result = run_resources(&api, &current, deadline, run_id) => result,
             result = server => result,
             result = monitor(&mut dcp) => result,
             signal = signals.join_next() => match signal {
@@ -167,6 +168,12 @@ pub(crate) async fn run(app: Host) -> Result<()> {
 
 async fn prepare(host: Host, current: &Path) -> Result<AppModel> {
     let (mut model, mut preparations) = host.builder.into_parts();
+    // Expand before adding Host defaults. Keep endpoint values symbolic until
+    // DCP allocates addresses for the consumer's network.
+    for index in 0..model.resources.len() {
+        let imported = model.reference_env(&model.resources[index])?;
+        model.resources[index].env.extend(imported);
+    }
     let jobs = model.resources.iter_mut().filter_map(|resource| {
         let ResourceKindSpec::Process { program, cwd, .. } = &mut resource.kind else {
             return None;
@@ -235,14 +242,15 @@ fn signals(stop: CancellationToken) -> Result<tokio::task::JoinSet<Result<()>>> 
     Ok(tasks)
 }
 
-async fn run_resources(api: &Api, current: &Path, deadline: Duration) -> Result<()> {
+async fn run_resources(api: &Api, current: &Path, deadline: Duration, run_id: Uuid) -> Result<()> {
+    let mut discovery = Discovery::default();
     let (model, client, observed) = (&api.model, &api.client, &api.observed);
     let (pre_start, scheduled): (Vec<_>, Vec<_>) = model
         .resources
         .iter()
         .partition(|r| model.is_pre_start_task(r));
     for task in pre_start {
-        launch_one(task, api, current, None)
+        launch_one(task, api, current, None, &discovery)
             .await
             .with_context(|| format!("running startup task '{}'", task.name))?;
     }
@@ -257,6 +265,13 @@ async fn run_resources(api: &Api, current: &Path, deadline: Duration) -> Result<
     )
     .await
     .context("timed out creating DCP services")??;
+    timeout(
+        deadline,
+        discovery.provision(model, client, observed, run_id),
+    )
+    .await
+    .context("timed out preparing DCP container network and tunnels")??;
+    let discovery = &discovery;
     // A task with dependencies participates in the same graph as services.
     // Keep the probes alive during startup, normal operation and restarts.
     let _checks = crate::health::start(model, observed)?;
@@ -264,7 +279,7 @@ async fn run_resources(api: &Api, current: &Path, deadline: Duration) -> Result<
     // dependent waiting on a failed migration is declared ahead of the task.
     stream::iter(scheduled.iter().copied().map(Ok))
         .try_for_each_concurrent(None, |r| async move {
-            timeout(deadline, launch_one(r, api, current, None))
+            timeout(deadline, launch_one(r, api, current, None, discovery))
                 .await
                 .map_err(|_| startup_timeout(r, &api.model, observed, deadline))?
                 .with_context(|| format!("starting resource '{}'", r.name))
@@ -280,7 +295,7 @@ async fn run_resources(api: &Api, current: &Path, deadline: Duration) -> Result<
             let mut commands = api.controls.register(&spec.name);
             async move {
                 while let Some(command) = commands.recv().await {
-                    let operation = apply_action(command.action, spec, api, current);
+                    let operation = apply_action(command.action, spec, api, current, discovery);
                     let result = timeout(deadline, operation).await.unwrap_or_else(|_| {
                         if command.action == Action::Stop {
                             Err(anyhow!(
@@ -310,6 +325,7 @@ async fn apply_action(
     spec: &ResourceSpec,
     api: &Api,
     current: &Path,
+    discovery: &Discovery,
 ) -> Result<()> {
     let (client, observed) = (&api.client, &api.observed);
     if action == Action::Stop {
@@ -320,7 +336,7 @@ async fn apply_action(
         observed.reset_health(&spec.name);
         return Ok(());
     }
-    launch_one(spec, api, current, Some(action)).await
+    launch_one(spec, api, current, Some(action), discovery).await
 }
 
 fn ready(spec: &ResourceSpec, status: &ResourceStatus) -> bool {
@@ -440,28 +456,14 @@ async fn launch_one(
     api: &Api,
     current: &Path,
     action: Option<Action>,
+    discovery: &Discovery,
 ) -> Result<()> {
     let (client, observed) = (&api.client, &api.observed);
     wait_for_dependencies(spec, &api.model, observed, action.is_some()).await?;
     if spec.lifecycle == ResourceLifecycle::StartupTask {
         eprintln!("Running startup task '{}'", spec.name);
     }
-    let mut env_vars = Vec::with_capacity(spec.env.len());
-    for (key, value) in &spec.env {
-        let value = match value {
-            EnvValue::Literal(value) => value.clone(),
-            EnvValue::Address(e) => {
-                let service = service_name(&e.resource, &e.endpoint);
-                loop {
-                    if let Some(addr) = observed.front(&service)? {
-                        break addr.to_string();
-                    }
-                    observed.change_or_tick().await;
-                }
-            }
-        };
-        env_vars.push((key.clone(), value));
-    }
+    let env_vars = discovery.environment(spec, &api.model, observed).await?;
     // Preserve the DCP Services and their public addresses. Only remove the
     // previous workload after its replacement's inputs have been validated.
     let remove_previous = async {
@@ -495,7 +497,13 @@ async fn launch_one(
                 .collect::<Result<Vec<_>>>()?;
             remove_previous.await?;
             client
-                .create_container(&spec.name, image, &ports, &env_vars)
+                .create_container(
+                    &spec.name,
+                    image,
+                    &ports,
+                    &env_vars,
+                    discovery.network(&spec.name),
+                )
                 .await?
         }
         ResourceKindSpec::Process { program, args, cwd } => {

@@ -1,6 +1,6 @@
 mod actions;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,6 +63,8 @@ pub(crate) struct ResourceView {
     status: ResourceStatus,
     command: String,
     dependencies: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    endpoint_schemes: BTreeMap<String, String>,
     actions: &'static [Action],
     generation: u64,
 }
@@ -84,12 +86,24 @@ impl ResourceView {
             command,
             actions: &[],
             generation: 0,
+            endpoint_schemes: spec
+                .endpoints
+                .iter()
+                .filter_map(|e| {
+                    e.scheme
+                        .as_ref()
+                        .map(|scheme| (e.name.clone(), scheme.clone()))
+                })
+                .collect(),
             dependencies: spec
                 .wait_dependencies()
-                .chain(spec.env.values().filter_map(|value| match value {
-                    EnvValue::Address(reference) => Some(reference.resource.as_str()),
-                    EnvValue::Literal(_) => None,
-                }))
+                .chain(spec.references.iter().map(|r| r.resource.as_str()))
+                .chain(
+                    spec.env
+                        .values()
+                        .filter_map(EnvValue::endpoint)
+                        .map(|e| e.resource.as_str()),
+                )
                 .map(str::to_owned)
                 .collect(),
         })
@@ -180,6 +194,28 @@ mod tests {
     use super::*;
     use crate::Host;
     use serde_json::json;
+
+    #[test]
+    fn discovery_exposes_provider_names_and_schemes_without_connection_strings() {
+        let mut app = Host::new();
+        app.add_process("orders", "server")
+            .tcp("admin", 8080)
+            .with_endpoint_scheme("admin", "http")
+            .with_connection_string("private-value");
+        app.add_process("api", "api")
+            .with_reference_as("orders", "db");
+        app.validate().unwrap();
+        let observed = Observation::default();
+        let view = |i: usize| {
+            serde_json::to_value(ResourceView::new(&app.model().resources[i], &observed).unwrap())
+                .unwrap()
+        };
+        assert_eq!(view(0)["endpoint_schemes"], json!({"admin": "http"}));
+        assert_eq!(view(1)["dependencies"], json!(["orders"]));
+        for resource in [view(0), view(1)] {
+            assert!(!resource.to_string().contains("private-value"));
+        }
+    }
 
     #[test]
     fn resource_dependencies_include_readiness_and_completion() {

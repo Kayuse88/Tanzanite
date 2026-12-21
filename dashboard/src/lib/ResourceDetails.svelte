@@ -68,7 +68,7 @@
       <dd>{resource.message}</dd>{/if}
     {#each Object.entries(resource.endpoints) as [name, address]}
       <dt>{name.toUpperCase()}</dt>
-      <dd><Endpoint {name} {address} {demo} full /></dd>
+      <dd><Endpoint {name} {address} schemes={resource.endpoint_schemes} {demo} full /></dd>
     {/each}
   </dl>
   {#each ['Depends on', 'Used by'] as heading, i}

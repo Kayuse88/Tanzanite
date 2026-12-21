@@ -125,6 +125,16 @@ test('demo controls leave other services and public endpoints intact', () => {
   assert.equal(db.pid, null);
 });
 
+test('endpoint schemes override web names and retain loopback link restrictions', () => {
+  const schemes = { admin: 'https', http: 'tcp', custom: 'javascript' };
+  assert.equal(endpointUrl('admin', '127.0.0.1:5000', schemes), 'https://127.0.0.1:5000');
+  assert.equal(endpointUrl('http', '127.0.0.1:5000', schemes), null);
+  assert.equal(endpointUrl('https', '[::1]:4000', schemes), 'https://[::1]:4000');
+  assert.equal(endpointUrl('custom', 'localhost:5000', schemes), null);
+  assert.equal(endpointUrl('admin', '192.168.0.1:5000', schemes), null);
+  assert.equal(endpointUrl('admin', 'localhost:5000@example.org', schemes), null);
+});
+
 test('links are limited to web endpoints on loopback and exit failures are visible', () => {
   assert.equal(endpointUrl('http', '127.0.0.1:5000'), 'http://127.0.0.1:5000');
   assert.equal(endpointUrl('https', '[::1]:4000'), 'https://[::1]:4000');

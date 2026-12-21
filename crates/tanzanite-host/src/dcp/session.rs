@@ -209,7 +209,13 @@ impl DcpSession {
             }
             // DCP marks its cleanup pass complete even if a deletion failed.
             // Confirm this session's workload objects have actually disappeared.
-            for kind in [Kind::Container, Kind::Executable, Kind::Service] {
+            for kind in [
+                Kind::Container,
+                Kind::Executable,
+                Kind::Service,
+                Kind::Tunnel,
+                Kind::Network,
+            ] {
                 ensure!(
                     self.client.list(kind).await?.is_empty(),
                     "DCP cleanup left {kind:?} resources"

@@ -54,9 +54,10 @@ export function stateClass(resource: Resource) {
   return 'idle';
 }
 
-export function endpointUrl(name: string, address: string) {
-  if (!/^https?$/i.test(name) || !/^(?:localhost|127\.\d+\.\d+\.\d+|\[::1\]):\d+$/.test(address)) return null;
-  return name.toLowerCase() + '://' + address;
+export function endpointUrl(name: string, address: string, schemes?: Resource['endpoint_schemes']) {
+  const scheme = schemes?.[name] ?? name;
+  if (!/^https?$/i.test(scheme) || !/^(?:localhost|127\.\d+\.\d+\.\d+|\[::1\]):\d+$/.test(address)) return null;
+  return scheme.toLowerCase() + '://' + address;
 }
 
 export function formatTime(ms: number, precise = false) {

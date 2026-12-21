@@ -208,7 +208,7 @@
             </td>
             <td class="endpoint">
               {#if entries.length}
-                <Endpoint name={entries[0][0]} address={entries[0][1]} {demo} />
+                <Endpoint name={entries[0][0]} address={entries[0][1]} schemes={resource.endpoint_schemes} {demo} />
                 {#if entries.length > 1}<button class="count" onclick={() => inspect(resource)}
                     >+{entries.length - 1}</button
                   >{/if}

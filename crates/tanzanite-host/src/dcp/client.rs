@@ -18,6 +18,8 @@ pub enum Kind {
     Endpoint,
     Container,
     Executable,
+    Network,
+    Tunnel,
 }
 
 impl Kind {
@@ -27,6 +29,8 @@ impl Kind {
             Self::Endpoint => "endpoints",
             Self::Container => "containers",
             Self::Executable => "executables",
+            Self::Network => "containernetworks",
+            Self::Tunnel => "containernetworktunnelproxies",
         }
     }
 
@@ -36,6 +40,8 @@ impl Kind {
             Self::Endpoint => "Endpoint",
             Self::Container => "Container",
             Self::Executable => "Executable",
+            Self::Network => "ContainerNetwork",
+            Self::Tunnel => "ContainerNetworkTunnelProxy",
         }
     }
 }
@@ -201,7 +207,6 @@ impl DcpClient {
         Ok(self.list_versioned(kind).await?.0)
     }
 
-    #[cfg(test)]
     pub(super) async fn get(&self, kind: Kind, name: &str) -> Result<Option<Value>> {
         let res = self
             .http
@@ -246,7 +251,13 @@ impl DcpClient {
             .context("opening DCP log stream")?
     }
 
-    async fn create(&self, kind: Kind, name: &str, producers: &[Value], spec: Value) -> Result<()> {
+    pub(super) async fn create(
+        &self,
+        kind: Kind,
+        name: &str,
+        producers: &[Value],
+        spec: Value,
+    ) -> Result<()> {
         let mut metadata = json!({"name":name});
         if !producers.is_empty() {
             metadata["annotations"] =
@@ -312,6 +323,7 @@ impl DcpClient {
         image: &str,
         ports: &[(String, u16)],
         env: &[(String, String)],
+        network: Option<&str>,
     ) -> Result<()> {
         let mut published: Vec<_> = ports.iter().map(|(_, p)| *p).collect();
         published.sort_unstable();
@@ -324,13 +336,11 @@ impl DcpClient {
             .iter()
             .map(|(service, port)| json!({"serviceName":service,"port":port}))
             .collect();
-        self.create(
-            Kind::Container,
-            name,
-            &producers,
-            json!({"image":image,"mode":"session","ports":bindings,"env":env_vars(env)}),
-        )
-        .await
+        let mut spec = json!({"image":image,"mode":"session","ports":bindings,"env":env_vars(env)});
+        if let Some(network) = network {
+            spec["networks"] = json!([{"name": network, "aliases": [super::network::alias(name)]}]);
+        }
+        self.create(Kind::Container, name, &producers, spec).await
     }
 
     pub async fn create_executable(

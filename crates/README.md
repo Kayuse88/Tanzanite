@@ -43,6 +43,22 @@ The dashboard opens automatically for local services. Use `tanzanite run --no-op
 
 After startup, use the dashboard’s **Resources** list or run `tanzanite stop web`, `tanzanite start web` or `tanzanite restart web` to control one service. Other services keep running and published addresses stay the same. One-off tasks are excluded. Starting or restarting a container recreates it and may discard data stored inside it.
 
+## Discover a service
+
+Use `with_reference` to pass the API's URL to a consumer. Add a wait when the consumer needs the API to be ready at startup.
+
+```rust
+let api = host.add_process("api", "./api")
+    .listen_tcp("http", "PORT")
+    .with_http_health_check("/ready")
+    .resource_ref();
+host.add_process("web", "./web")
+    .with_reference(&api)
+    .wait_for(api);
+```
+
+The Host sets `services__api__http__0` on `web`. Rust clients can use `tanzanite::discovery::service_url("api", "http")?` to read the URL. See [service discovery and references](https://github.com/Kayuse88/Tanzanite#service-discovery-and-references) for connection strings, aliases and container networking.
+
 ## Wait for services and tasks
 
 The Host checks service health during startup and throughout the session. In this example the migration receives the database address and waits for its TCP check. Only a successful migration allows the API to start. The API exposes its own HTTP check.
