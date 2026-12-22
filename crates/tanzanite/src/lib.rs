@@ -65,9 +65,11 @@ pub struct ResourceSpec {
     pub references: Vec<ServiceReference>,
     /// Value exported to consumers of this service in place of its endpoint URLs.
     pub connection_string: Option<EnvValue>,
-    /// Endpoints that must accept TCP connections before launch.
+    /// Endpoints that must accept TCP connections, set by [`Resource::wait_tcp`].
     pub wait_for: Vec<EndpointRef>,
+    /// Services that must be ready, set by [`Resource::wait`].
     pub wait_for_ready: Vec<ResourceRef>,
+    /// Tasks that must exit successfully, set by [`Resource::wait_completion`].
     pub wait_for_completion: Vec<ResourceRef>,
     pub health_checks: Vec<HealthCheck>,
 }

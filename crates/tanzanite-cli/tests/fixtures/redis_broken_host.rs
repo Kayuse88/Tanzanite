@@ -9,6 +9,6 @@ async fn main() -> Result<()> {
         .endpoint("redis", 6379)
         .get_endpoint("redis");
     app.add_process("api", "./missing-e2e-api")
-        .wait_for_tcp(redis);
+        .wait_tcp(redis);
     app.run().await
 }

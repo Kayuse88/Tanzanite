@@ -1,6 +1,6 @@
 //! Register native Turborepo builds and development tasks with a Tanzanite Host.
 //!
-//! Standalone builds finish before services start. Use `wait_for_completion`
+//! Standalone builds finish before services start. Use `wait_completion`
 //! to gate specific services on a build while unrelated services can start.
 //! Register a persistent task as a process to publish endpoints, attach environment
 //! variables, or observe its logs. Turbo retains its environment filtering and
@@ -25,7 +25,7 @@
 //! let assets = app.add_turbo_build("assets", workspace.clone(), "build")?;
 //! app.add_turbo_task("web", workspace, "dev")?
 //!     .http_endpoint("PORT")
-//!     .wait_for_completion(assets);
+//!     .wait_completion(assets);
 //! # Ok(())
 //! # }
 //! ```
@@ -215,7 +215,7 @@ pub trait TurboAppExt {
 
     /// Run a finite Turbo task once per Host run. A build with no dependencies
     /// or explicit dependents runs before services start. Pass the returned
-    /// handle to `wait_for_completion` to select the services that need it.
+    /// handle to `wait_completion` to select the services that need it.
     fn add_turbo_build(
         &self,
         name: impl Into<String>,
@@ -341,9 +341,9 @@ mod tests {
         let assets = app.add_turbo_build("assets", dir.path(), "build").unwrap();
         app.add_turbo_task("web", dir.path(), "dev")
             .unwrap()
-            .wait_for_completion(assets);
+            .wait_completion(assets);
         app.add_process("preview", "preview")
-            .wait_for_completion(assets);
+            .wait_completion(assets);
         app.validate().unwrap();
 
         let model = app.model();

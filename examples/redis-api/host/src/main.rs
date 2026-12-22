@@ -14,7 +14,7 @@ async fn main() -> Result<()> {
     host.add_rust_app("api", "../api/Cargo.toml")
         .http_endpoint("PORT")
         .reference(cache)
-        .wait_for(cache)
+        .wait(cache)
         .http_health_check("/ping");
 
     host.build()?.run().await

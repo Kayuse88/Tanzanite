@@ -64,7 +64,7 @@ tanzanite restart web
 
 Use **Stop** or **Restart** for a running service and **Start** for a stopped or exited service. The CLI also works with `--no-dashboard`. Select a specific Host with `--manifest-path <path>` or a specific run with `--run <id>`.
 
-The Host keeps the published endpoint addresses and leaves other resources running. Clients may see connection failures while a dependency is down. Start any stopped dependencies first. A service declared with `wait_for` must also be healthy before you can start or restart its dependents. A restart uses the prepared executable and checks readiness again. It skips project builds and one-off startup tasks. Stopping a service keeps its last console output available until the next start.
+The Host keeps the published endpoint addresses and leaves other resources running. Clients may see connection failures while a dependency is down. Start any stopped dependencies first. If you configure a resource with `.wait(service)`, the service must also be healthy before you can start or restart that resource. A restart uses the prepared executable and checks readiness again. It skips project builds and one-off startup tasks. Stopping a service keeps its last console output available until the next start.
 
 **Container data** can be lost when you start or restart a container. Tanzanite creates a new container from the declared image. Save any data you need outside the container first.
 
@@ -110,7 +110,7 @@ async fn main() -> Result<()> {
     host.add_rust_app("api", "../api/Cargo.toml")
         .http_endpoint("PORT")
         .reference(cache)
-        .wait_for(cache)
+        .wait(cache)
         .http_health_check("/ping");
 
     host.build()?.run().await
@@ -119,7 +119,7 @@ async fn main() -> Result<()> {
 
 With Docker or Podman running, launch this example using `tanzanite run --manifest-path examples/redis-api/host/Cargo.toml` from the repository root. Run `tanzanite ps` to find the API's `http` address. A request to `/ping` at that address returns `PONG` from Redis. [Redis API example](examples/redis-api)
 
-`add_process()` and `add_container()` return copyable resource handles. You can keep several handles, configure them in any order and pass the same handle to multiple consumers. Both `reference(cache)` and `wait_for(cache)` above refer to a single container.
+`add_process()` and `add_container()` return copyable resource handles. You can keep several handles, configure them in any order and pass the same handle to multiple consumers. Both `reference(cache)` and `wait(cache)` above refer to a single container.
 
 ### Build and run
 
@@ -160,7 +160,7 @@ let api = host.add_process("api", "./api")
 
 host.add_process("web", "./web")
     .reference(api)
-    .wait_for(api);
+    .wait(api);
 ```
 
 The Host sets `services__api__http__0` on `web` to a URL such as `http://127.0.0.1:50123`. A Rust client with the `tanzanite` crate can read it with `tanzanite::discovery::service_url("api", "http")?`. The [Node.js example](examples/monorepo) uses `process.env.services__api__http__0`. The published address stays the same across service restarts within the run.
@@ -181,11 +181,11 @@ The [Redis example](examples/redis-api/host/src/main.rs) checks the Redis port a
 
 | Host API | When the dependent can start |
 | --- | --- |
-| `.wait_for_tcp(endpoint)` | The named backend port accepts a TCP connection. This is a one-time check on each launch. |
-| `.wait_for(service)` | DCP reports the service running, its endpoints are published and every configured check is healthy. Without checks, only the running state and published endpoints are required. |
-| `.wait_for_completion(task)` | A process marked with `.run_to_completion()` has exited with code 0. Failure stops startup and the Host cleans up the session. |
+| `.wait_tcp(endpoint)` | The named backend port accepts a TCP connection. This is a one-time check on each launch. |
+| `.wait(service)` | DCP reports the service running, its endpoints are published and every configured check is healthy. Without checks, only the running state and published endpoints are required. |
+| `.wait_completion(task)` | A process marked with `.run_to_completion()` has exited with code 0. Failure stops startup and the Host cleans up the session. |
 
-Pass a resource handle directly to `wait_for` or `wait_for_completion`. Resource names and owned references from `.resource_ref()` also work. For `wait_for`, passing an endpoint selects the owning service. The Host validates wait targets and rejects cycles before building any registered projects.
+Pass a resource handle directly to `.wait()` or `.wait_completion()`. Resource names and owned references from `.resource_ref()` also work. Passing an endpoint to `.wait()` selects the owning service. Use `.wait_tcp()` to check only that endpoint. The Host validates wait targets and rejects cycles before building any registered projects.
 
 For example, suppose `./migrate` and `./api` read the database address from `DB_ADDR`. The database process exposes an HTTP readiness endpoint in addition to its SQL port. This Host waits for database readiness, runs the migration once and starts the API only after migration succeeds.
 
@@ -199,18 +199,18 @@ let sql = db.get_endpoint("sql");
 
 let migration = host.add_process("migrate", "./migrate")
     .env("DB_ADDR", sql.address())
-    .wait_for(db)
+    .wait(db)
     .run_to_completion();
 
 host.add_process("api", "./api")
     .env("DB_ADDR", sql.address())
     .http_endpoint("PORT")
     .http_health_check("/health")
-    .wait_for(db)
-    .wait_for_completion(migration);
+    .wait(db)
+    .wait_completion(migration);
 ```
 
-Standalone tasks such as builds still run in declaration order before services. A task that waits on a resource, consumes an endpoint address or is the target of `wait_for_completion` runs alongside the services according to its dependencies. Only explicit waits delay a dependent. An address reference by itself supplies configuration as soon as DCP allocates the address. Tasks cannot expose ports or declare health checks. Restarting a service reuses successful task results for the current session.
+Standalone tasks such as builds still run in declaration order before services. A task that waits on a resource, consumes an endpoint address or is the target of `.wait_completion()` runs alongside the services according to its dependencies. Only explicit waits delay a dependent. An address reference by itself supplies configuration as soon as DCP allocates the address. Tasks cannot expose ports or declare health checks. Restarting a service reuses successful task results for the current session.
 
 #### Configure a check
 
@@ -235,7 +235,7 @@ Checks run in parallel with a two-second timeout per check. The Host repeats the
 
 ### JavaScript apps
 
-Add `tanzanite-javascript` to the Host to run a Node.js file directly or run a script from a project's `package.json`. Project paths are relative to the Host working directory. Both methods support `.http_endpoint()`, `.https_endpoint()`, `.env()`, `.arg()`, and `.wait_for_tcp()`.
+Add `tanzanite-javascript` to the Host to run a Node.js file directly or run a script from a project's `package.json`. Project paths are relative to the Host working directory. Both methods support `.http_endpoint()`, `.https_endpoint()`, `.env()`, `.arg()`, and `.wait_tcp()`.
 
 ```rust
 use tanzanite_javascript::JavaScriptAppExt;
@@ -289,7 +289,7 @@ By default, Tanzanite uses the interpreter in the project's `.venv`. If no virtu
 | --- | --- |
 | `add_pnpm_script(name, workspace, script)` | Run a script in the selected package with `pnpm run` |
 | `add_pnpm_exec(name, workspace, command)` | Invoke an executable in the selected package with `pnpm exec` |
-| `add_turbo_build(name, workspace, task)` | Register a one-off Turbo task and return its handle for `wait_for_completion()` |
+| `add_turbo_build(name, workspace, task)` | Register a one-off Turbo task and return its handle for `wait_completion()` |
 | `add_turbo_task(name, workspace, task)` | Register a long-running Turbo task, such as a dev server, as a process |
 
 ```rust
@@ -307,10 +307,10 @@ let api = host.add_pnpm_exec("api", package, python)?
 host.add_turbo_task("web", web, "dev")?
     .http_endpoint("PORT")
     .reference(api)
-    .wait_for_tcp(api.get_endpoint("http"));
+    .wait_tcp(api.get_endpoint("http"));
 ```
 
-The standalone `build-web` task runs before both services. To let the API start during the build, save the handle returned by `add_turbo_build(...)?` as `assets` and add `.wait_for_completion(assets)` to the web service.
+The standalone `build-web` task runs before both services. To let the API start during the build, save the handle returned by `add_turbo_build(...)?` as `assets` and add `.wait_completion(assets)` to the web service.
 
 Workspace paths are relative to the Host working directory. Both integrations support multiple calls to `.filter()` and pass the selectors to the respective tool unchanged. pnpm requires `pnpm-workspace.yaml`, and Turbo requires `turbo.json` or `turbo.jsonc`. Add `PORT` and `services__api__http__0` to the dev task's `passThroughEnv` so the web server receives its port and the API URL. Register each server that needs a port as its own Host resource with a package filter so you can inspect it individually with `ps` and `logs`. The PID belongs to the command DCP launches.
 

@@ -180,8 +180,8 @@ pub enum Container {}
 /// A copyable handle to a resource registered with a [`ResourceBuilder`].
 ///
 /// Each configuration method updates the same declaration and returns its handle.
-/// Pass handles directly to [`Self::reference`], [`Self::wait_for`] or
-/// [`Self::wait_for_completion`]. The handle borrows the builder until its last use.
+/// Pass handles directly to [`Self::reference`], [`Self::wait`] or
+/// [`Self::wait_completion`]. The handle borrows the builder until its last use.
 pub struct Resource<'a, K> {
     builder: &'a ResourceBuilder,
     id: ResourceId,
@@ -276,7 +276,7 @@ impl<K> Resource<'_, K> {
     ///     .http_endpoint("PORT")
     ///     .https_endpoint("HTTPS_PORT")
     ///     .env("CACHE_ADDR", redis.address())
-    ///     .wait_for_tcp(redis);
+    ///     .wait_tcp(redis);
     /// app.validate()?;
     /// # Ok::<(), anyhow::Error>(())
     /// ```
@@ -352,7 +352,7 @@ impl<K> Resource<'_, K> {
 
     /// Import the service's connection string or all its endpoint URLs. Pass an
     /// [`EndpointRef`] to import just that URL, even if a connection string exists.
-    /// Explicit [`Self::env`] values win. Add [`Self::wait_for`] separately for readiness.
+    /// Explicit [`Self::env`] values win. Add [`Self::wait`] separately for readiness.
     ///
     /// ```
     /// use tanzanite::ResourceBuilder;
@@ -360,7 +360,7 @@ impl<K> Resource<'_, K> {
     /// let app = ResourceBuilder::new();
     /// let api = app.add_process("catalog-api", "server")
     ///     .http_endpoint("PORT");
-    /// app.add_container("frontend", "web").reference(api).wait_for(api);
+    /// app.add_container("frontend", "web").reference(api).wait(api);
     /// app.validate()?;
     /// let model = app.model();
     /// let vars = model.reference_env(&model.resources[1])?;
@@ -414,13 +414,13 @@ impl<K> Resource<'_, K> {
     }
 
     /// Wait for a specific backend port to accept TCP connections.
-    pub fn wait_for_tcp(self, endpoint: EndpointRef) -> Self {
+    pub fn wait_tcp(self, endpoint: EndpointRef) -> Self {
         self.update(|spec| spec.wait_for.push(endpoint))
     }
 
     /// Wait for a service to be running and its configured health checks to pass.
     /// Passing an endpoint reference selects its owning service.
-    pub fn wait_for(self, service: impl Into<ResourceRef>) -> Self {
+    pub fn wait(self, service: impl Into<ResourceRef>) -> Self {
         let service = service.into();
         self.update(|spec| spec.wait_for_ready.push(service))
     }
@@ -434,13 +434,13 @@ impl<K> Resource<'_, K> {
     /// let db = app.add_process("db", "database")
     ///     .endpoint("sql", 5432).tcp_health_check("sql");
     /// let migrate = app.add_process("migrate", "migrate")
-    ///     .env("DB_ADDR", db.get_endpoint("sql").address()).wait_for(db)
+    ///     .env("DB_ADDR", db.get_endpoint("sql").address()).wait(db)
     ///     .run_to_completion();
-    /// app.add_process("api", "api").wait_for_completion(migrate);
+    /// app.add_process("api", "api").wait_completion(migrate);
     /// app.validate()?;
     /// # Ok::<(), anyhow::Error>(())
     /// ```
-    pub fn wait_for_completion(self, task: impl Into<ResourceRef>) -> Self {
+    pub fn wait_completion(self, task: impl Into<ResourceRef>) -> Self {
         let task = task.into();
         self.update(|spec| spec.wait_for_completion.push(task))
     }
@@ -608,13 +608,13 @@ fn validate(model: &AppModel) -> Result<()> {
             (
                 &resource.wait_for_ready,
                 ResourceLifecycle::Service,
-                "wait_for",
+                "wait()",
                 "service",
             ),
             (
                 &resource.wait_for_completion,
                 ResourceLifecycle::StartupTask,
-                "wait_for_completion",
+                "wait_completion()",
                 "startup task",
             ),
         ] {
@@ -700,7 +700,7 @@ mod tests {
         for index in 0..32 {
             app.add_process(format!("worker-{index}"), "worker")
                 .reference(api)
-                .wait_for(api);
+                .wait(api);
         }
         same_api.listen_tcp("admin", "PORT");
         api.tcp_health_check("admin");
@@ -732,11 +732,11 @@ mod tests {
             .add_process("migration", "migrate")
             .reference(borrowed)
             .reference(&owned)
-            .wait_for(borrowed)
+            .wait(borrowed)
             .run_to_completion();
         app.add_process("api", "api")
             .reference_as(db, "store")
-            .wait_for_completion(migration);
+            .wait_completion(migration);
         app.validate().unwrap();
         let model = app.model();
         assert_eq!(
@@ -762,7 +762,7 @@ mod tests {
             .env("OTHER", endpoint("second", "web").address());
         app.add_process("second", "b")
             .endpoint("web", 4001)
-            .wait_for_tcp(endpoint("first", "web"))
+            .wait_tcp(endpoint("first", "web"))
             .env("OTHER", endpoint("first", "web").address());
         app.validate().unwrap();
     }
@@ -778,7 +778,7 @@ mod tests {
         let model = app.model();
         assert_eq!(model.resources[0].lifecycle, ResourceLifecycle::StartupTask);
         assert!(model.is_pre_start_task(&model.resources[0]));
-        app.add_process("web", "web").wait_for_completion("assets");
+        app.add_process("web", "web").wait_completion("assets");
         app.validate().unwrap();
         let updated = app.model();
         assert!(!updated.is_pre_start_task(&updated.resources[0]));
@@ -795,15 +795,15 @@ mod tests {
         let migrate = app
             .add_process("migrate", "migrate")
             .env("DB_ADDR", db.address())
-            .wait_for(&db)
+            .wait(&db)
             .run_to_completion()
             .resource_ref();
         app.add_process("seed", "seed")
-            .wait_for_completion(&migrate)
+            .wait_completion(&migrate)
             .run_to_completion();
         app.add_process("api", "api")
-            .wait_for(db)
-            .wait_for_completion("seed");
+            .wait(db)
+            .wait_completion("seed");
         app.validate().unwrap();
         let model = app.model();
         let resources = &model.resources;
@@ -827,7 +827,7 @@ mod tests {
             .env("API", api.address())
             .run_to_completion();
         app.add_process("ping", "probe")
-            .wait_for_tcp(api)
+            .wait_tcp(api)
             .run_to_completion();
         app.validate().unwrap();
         let model = app.model();
@@ -865,12 +865,20 @@ mod tests {
             app.add_process("server", "server");
             let client = app.add_process("client", "client");
             if completion {
-                client.wait_for_completion(target.to_owned());
+                client.wait_completion(target.to_owned());
             } else {
-                client.wait_for(target);
+                client.wait(target);
             }
             let error = app.validate().unwrap_err().to_string();
-            assert!(error.contains(problem) && error.contains(target), "{error}");
+            let method = if completion {
+                "wait_completion()"
+            } else {
+                "wait()"
+            };
+            assert!(
+                error.contains(method) && error.contains(problem) && error.contains(target),
+                "{error}"
+            );
         }
     }
 
@@ -880,14 +888,13 @@ mod tests {
         let db = app
             .add_process("db", "database")
             .endpoint("sql", 5432)
-            .wait_for("api")
+            .wait("api")
             .get_endpoint("sql");
         let migration = app
             .add_process("migration", "migrate")
             .run_to_completion()
-            .wait_for_tcp(db);
-        app.add_process("api", "server")
-            .wait_for_completion(migration);
+            .wait_tcp(db);
+        app.add_process("api", "server").wait_completion(migration);
         let error = app.validate().unwrap_err().to_string();
         assert!(
             error.contains("cyclic") && error.contains("api, db, migration"),
@@ -900,10 +907,10 @@ mod tests {
         let app = ResourceBuilder::new();
         app.add_process("first", "a")
             .endpoint("web", 4000)
-            .wait_for_tcp(endpoint("second", "web"));
+            .wait_tcp(endpoint("second", "web"));
         app.add_process("second", "b")
             .endpoint("web", 4001)
-            .wait_for_tcp(endpoint("first", "web"));
+            .wait_tcp(endpoint("first", "web"));
         assert!(app.validate().unwrap_err().to_string().contains("cyclic"));
     }
 
@@ -919,7 +926,7 @@ mod tests {
             .contains("foo-bar-http"));
         let app = ResourceBuilder::new();
         app.add_process("foo", "a")
-            .wait_for_tcp(endpoint("foo", "missing"));
+            .wait_tcp(endpoint("foo", "missing"));
         assert!(app
             .validate()
             .unwrap_err()

@@ -50,10 +50,10 @@ async fn run_host() -> Result<()> {
         .http_health_check("/health");
     let migration = process(&host, "migration")?
         .env("DB_ADDR", db.get_endpoint("http").address())
-        .wait_for(db)
-        .wait_for_completion(prepare)
+        .wait(db)
+        .wait_completion(prepare)
         .run_to_completion();
-    consumer.wait_for_completion(migration).wait_for(db);
+    consumer.wait_completion(migration).wait(db);
 
     let result = host.run().await;
     if Path::new("fail").exists() {

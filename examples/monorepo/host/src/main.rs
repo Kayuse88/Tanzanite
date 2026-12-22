@@ -25,6 +25,6 @@ async fn main() -> Result<()> {
     host.add_turbo_task("web", web, "dev")?
         .http_endpoint("PORT")
         .reference(api)
-        .wait_for_tcp(api.get_endpoint("http"));
+        .wait_tcp(api.get_endpoint("http"));
     host.run().await
 }

@@ -672,8 +672,8 @@ mod tests {
     async fn completion_requires_success_of_every_task_and_is_reusable() {
         let app = Host::new();
         app.add_process("api", "run")
-            .wait_for_completion("a")
-            .wait_for_completion("b");
+            .wait_completion("a")
+            .wait_completion("b");
         for name in ["a", "b"] {
             app.add_process(name, "build").run_to_completion();
         }

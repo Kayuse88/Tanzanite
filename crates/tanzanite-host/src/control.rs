@@ -224,12 +224,12 @@ mod tests {
             .endpoint("sql", 5432)
             .get_endpoint("sql");
         app.add_process("migrate", "migrate")
-            .wait_for(&db)
+            .wait(&db)
             .run_to_completion();
         app.add_process("api", "server")
-            .wait_for("db")
+            .wait("db")
             .env("DB_ADDR", db.address())
-            .wait_for_completion("migrate");
+            .wait_completion("migrate");
         let app = app.build().unwrap();
         let observed = Observation::default();
         let deps = |i: usize| {
@@ -262,8 +262,8 @@ mod tests {
             .env("TOKEN", "secret")
             .env("DB", db.address())
             .env("CACHE", cache.address())
-            .wait_for_tcp(queue)
-            .wait_for_tcp(cache);
+            .wait_tcp(queue)
+            .wait_tcp(cache);
         let app = app.build().unwrap();
 
         let observed = Observation::default();

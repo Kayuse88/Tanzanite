@@ -40,8 +40,8 @@ async fn run_host() -> Result<()> {
         .env("SERVER_HOST", server.host())
         .env("SERVER_PORT", server.port())
         .env("SERVER_URL", server.url())
-        .wait_for_tcp(cache)
-        .wait_for_tcp(server);
+        .wait_tcp(cache)
+        .wait_tcp(server);
     host.run().await
 }
 

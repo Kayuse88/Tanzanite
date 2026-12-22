@@ -47,7 +47,7 @@ After startup, use the dashboard’s **Resources** list or run `tanzanite stop w
 
 ## Discover a service
 
-`add_process` returns a copyable resource handle. Pass the same handle to `reference` for the API's URL and to `wait_for` when the consumer needs the API to be ready at startup.
+`add_process` returns a copyable resource handle. Use `.reference(api)` to pass the API's URL to the consumer. Add `.wait(api)` if the consumer needs the API to be ready at startup.
 
 ```rust
 let api = host.add_process("api", "./api")
@@ -55,7 +55,7 @@ let api = host.add_process("api", "./api")
     .http_health_check("/ready");
 host.add_process("web", "./web")
     .reference(api)
-    .wait_for(api);
+    .wait(api);
 ```
 
 `http_endpoint("PORT")` passes a DCP-assigned listening port to the local API in `PORT`. For fixed ports, use `http_endpoint(8080)` or `https_endpoint(8443)` on a process or container. HTTPS requires the service to configure TLS. Use `api.get_endpoint("http")` to reference just the HTTP endpoint.
@@ -73,14 +73,14 @@ let db = host.add_process("db", "./database")
 let sql = db.get_endpoint("sql");
 let migration = host.add_process("migrate", "./migrate")
     .env("DB_ADDR", sql.address())
-    .wait_for(db)
+    .wait(db)
     .run_to_completion();
 host.add_process("api", "./api")
     .env("DB_ADDR", sql.address())
     .http_endpoint("PORT")
     .http_health_check("/health")
-    .wait_for(db)
-    .wait_for_completion(migration);
+    .wait(db)
+    .wait_completion(migration);
 ```
 
 Use the Resources page or `tanzanite ps` to see health separately from process state. See [health checks and startup dependencies](https://github.com/Kayuse88/Tanzanite#health-checks-and-startup-dependencies) for custom checks, timeouts and task ordering.

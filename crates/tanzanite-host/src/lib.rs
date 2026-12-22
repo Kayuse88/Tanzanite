@@ -53,7 +53,7 @@ impl Host {
     ///
     /// let host = Host::new();
     /// let api = host.add_process("api", "./api").http_endpoint("PORT");
-    /// host.add_process("web", "./web").reference(api).wait_for(api);
+    /// host.add_process("web", "./web").reference(api).wait(api);
     /// let app = host.build()?;
     /// assert_eq!(app.model().resources.len(), 2);
     /// # Ok::<(), anyhow::Error>(())
@@ -140,7 +140,7 @@ mod tests {
                 panic!("preparation polled before run")
             })
             .http_endpoint("PORT");
-        host.add_process("web", "web").reference(api).wait_for(api);
+        host.add_process("web", "web").reference(api).wait(api);
         let app = host.build().unwrap();
         let [api, web] = &app.model().resources[..] else {
             panic!("expected API and web")

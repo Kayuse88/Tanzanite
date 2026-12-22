@@ -38,7 +38,7 @@ async fn run_host() -> Result<()> {
         .endpoint_scheme("admin", "http")
         .http_health_check_on("http", "/")
         .http_health_check_on("admin", "/")
-        .wait_for_completion(configure);
+        .wait_completion(configure);
     let http = api.get_endpoint("http");
     let admin = api.get_endpoint("admin");
 
@@ -56,7 +56,7 @@ async fn run_host() -> Result<()> {
         .env("API_ADDR", http.address())
         .env("API_HOST", http.host())
         .env("API_PORT", http.port())
-        .wait_for(api)
+        .wait(api)
         .run_to_completion();
     host.build()?.run().await
 }
