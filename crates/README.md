@@ -18,7 +18,7 @@ With stable Rust installed, create a new project.
 ```sh
 cargo new host
 cd host
-cargo add tanzanite-host@0.2 anyhow
+cargo add tanzanite-host@0.3 anyhow
 cargo add tokio@1 --features macros,rt-multi-thread
 ```
 
@@ -87,7 +87,7 @@ Use the Resources page or `tanzanite ps` to see health separately from process s
 
 ## Choose an integration
 
-Add the crates you need alongside `tanzanite-host`. Keep the Host and its integrations on the same release line, for example `cargo add tanzanite-rust@0.2`.
+Add the crates you need alongside `tanzanite-host`. Keep the Host and its integrations on the same release line, for example `cargo add tanzanite-rust@0.3`.
 
 | Crate | What it runs |
 | --- | --- |
@@ -105,9 +105,21 @@ Depend on `tanzanite` for the application model and implement an extension trait
 
 Use `&self` on registration methods so callers can hold several resource handles at once. Return the handle from `add_process` or `add_process_with` after configuring it. During configuration, `ResourceBuilder::model()` returns an owned snapshot. After `Host::build()`, `Application::model()` borrows the validated model.
 
+## Upgrade from 0.2
+
+Update the CLI, Host and integration crates to 0.3 together. Existing `host.run().await` calls still work.
+
+| In 0.2 | In 0.3 |
+| --- | --- |
+| `.tcp("sql", 5432)` | `.endpoint("sql", 5432)` |
+| `db.endpoint("sql")` | `db.get_endpoint("sql")` |
+| `.wait_for_tcp(sql)` | `.wait_tcp(sql)` |
+
+Resource configuration methods return copyable handles. If you maintain an integration, use `&self` to register resources and account for the owned snapshot returned by `ResourceBuilder::model()`. The Turbo integration now returns the build task handle from `add_turbo_build()`.
+
 ## Upgrade from 0.1
 
-Replace `tanzanite-apphost` with `tanzanite-host` and update `use tanzanite_apphost::AppHost` to `use tanzanite_host::Host`. Change `AppHost::new()` to `Host::new()` and update the CLI and your integrations to 0.2. The CLI recognizes both `host/` and the older `apphost/` directory.
+Replace `tanzanite-apphost` with `tanzanite-host` and update `use tanzanite_apphost::AppHost` to `use tanzanite_host::Host`. Change `AppHost::new()` to `Host::new()` and follow the [0.2 migration steps](#upgrade-from-02). The CLI recognizes both `host/` and the older `apphost/` directory.
 
 ## License
 

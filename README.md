@@ -21,7 +21,7 @@ With the CLI installed, you can also use `tanzanite run --manifest-path examples
 
 Each Host uses Microsoft Developer Control Plane (DCP) **0.27.3**. An explicit `TANZANITE_DCP_PATH` takes priority, followed by the copy in a [packaged CLI](#run-a-packaged-release), then `dcp` on `PATH`. If none is available, the Host downloads the official package from NuGet on the first run for a [supported platform](#build-a-release-package). It verifies the pinned SHA-256, version and commit before use and reuses the verified package offline. Set `TANZANITE_DCP_AUTO_INSTALL=0` to prevent downloads. A configured or installed DCP with the wrong version produces an error.
 
-For existing projects, follow the [0.1 migration steps](crates/README.md#upgrade-from-01). The CLI recognizes both `host/Cargo.toml` and `apphost/Cargo.toml`. Use `--manifest-path` to select a specific Host in a workspace with multiple candidates.
+For existing projects, see the migration steps for [0.2](crates/README.md#upgrade-from-02) or [0.1](crates/README.md#upgrade-from-01). The CLI recognizes both `host/Cargo.toml` and `apphost/Cargo.toml`. Use `--manifest-path` to select a specific Host in a workspace with multiple candidates.
 
 ## Run a packaged release
 
@@ -370,7 +370,7 @@ Windows cross-compilation also supports the corresponding `*-pc-windows-gnullvm`
 | --- | --- | --- |
 | Pull request or push to `main` | [CI](.github/workflows/ci.yml) | Rust formatting, Clippy, workspace tests and Python packaging tests. The dashboard runs its checks, tests and build in parallel. |
 | **Actions → Package and release Tanzanite → Run workflow** | [Package and release](.github/workflows/package.yml) | Release notes preview, workspace and packaging tests, a crates.io dry run, and a Host smoke test for each of the seven CLI archives. Nothing is published. |
-| Push a stable version tag such as `v0.2.1` | [Package and release](.github/workflows/package.yml) | The same package checks, followed by publication to crates.io and GitHub Releases. |
+| Push a stable version tag such as `v0.3.0` | [Package and release](.github/workflows/package.yml) | The same package checks, followed by publication to crates.io and GitHub Releases. |
 
 ### One-time setup
 
@@ -399,11 +399,11 @@ Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) for d
 
 ### Release a version
 
-Update the workspace version, internal dependency versions and `Cargo.lock` together. Include any [rebuilt dashboard assets](dashboard/README.md#verify-and-update-the-embedded-ui). From the reviewed commit on `main`, push a stable `vMAJOR.MINOR.PATCH` tag matching every publishable crate. For example, for version `0.2.1`, run
+Update the workspace version, internal dependency versions and `Cargo.lock` together. Include any [rebuilt dashboard assets](dashboard/README.md#verify-and-update-the-embedded-ui). From the reviewed commit on `main`, push a stable `vMAJOR.MINOR.PATCH` tag matching every publishable crate. For example, for version `0.3.0`, run
 
 ```sh
-git tag -a v0.2.1 -m "Tanzanite v0.2.1"
-git push origin refs/tags/v0.2.1
+git tag -a v0.3.0 -m "Tanzanite v0.3.0"
+git push origin refs/tags/v0.3.0
 ```
 
 After all archives and checksums pass verification, Cargo publishes the crates in dependency order. The final job creates a GitHub Release with generated notes and all 14 files. If an upload fails, use **Re-run failed jobs** on the original run. The crates.io job skips versions with identical checksums and stops on a yanked version or a checksum mismatch. Keep the original tag in place.

@@ -540,7 +540,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hello-http"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tanzanite-host",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "hello-javascript"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tanzanite-host",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "hello-python"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tanzanite-host",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "hello-web"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "monorepo-host"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tanzanite-host",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "redis-api"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "redis-host"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tanzanite-host",
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "tanzanite"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rustix",
@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "tanzanite-bun"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tanzanite",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "tanzanite-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1634,7 +1634,7 @@ dependencies = [
 
 [[package]]
 name = "tanzanite-host"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1659,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "tanzanite-javascript"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -1669,7 +1669,7 @@ dependencies = [
 
 [[package]]
 name = "tanzanite-pnpm"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tanzanite",
@@ -1678,7 +1678,7 @@ dependencies = [
 
 [[package]]
 name = "tanzanite-python"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tanzanite",
@@ -1687,14 +1687,14 @@ dependencies = [
 
 [[package]]
 name = "tanzanite-rust"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "tanzanite",
 ]
 
 [[package]]
 name = "tanzanite-turbo"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tanzanite",
@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "tanzanite-yarn"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tanzanite",
