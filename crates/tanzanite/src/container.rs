@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use crate::{Container, Resource, ResourceBuilder};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{ensure, Result};
@@ -13,13 +14,76 @@ pub enum ContainerLifetime {
     Persistent,
 }
 
+/// Marker for an image built by DCP.
+pub enum Dockerfile {}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DockerBuild {
+    /// Build root, relative to the Host package.
+    pub context: PathBuf,
+    /// File relative to the build root, defaulting to Dockerfile.
+    pub dockerfile: PathBuf,
+    pub args: BTreeMap<String, String>,
+    pub stage: Option<String>,
+}
+
+impl ResourceBuilder {
+    /// Build a local Dockerfile before launching the container. Use
+    /// `dockerfile()` to select another file relative to the context directory.
+    pub fn add_dockerfile(
+        &self,
+        name: impl Into<String>,
+        context: impl Into<PathBuf>,
+    ) -> Resource<'_, Container<Dockerfile>> {
+        let name = name.into();
+        let build = DockerBuild {
+            context: context.into(),
+            dockerfile: "Dockerfile".into(),
+            ..DockerBuild::default()
+        };
+        self.add_container(&name, format!("tanzanite-{name}:local"))
+            .specialize()
+            .configure(|options| options.build = Some(Box::new(build)))
+    }
+}
+
+impl Resource<'_, Container<Dockerfile>> {
+    fn build_options(self, apply: impl FnOnce(&mut DockerBuild)) -> Self {
+        self.configure(|o| apply(o.build.get_or_insert_with(Default::default)))
+    }
+
+    pub fn dockerfile(self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        self.build_options(|build| build.dockerfile = path)
+    }
+    /// Set a non-secret Docker build argument. Build arguments may be visible in image history.
+    pub fn build_arg(self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let (key, value) = (name.into(), value.into());
+        self.build_options(|build| {
+            build.args.insert(key, value);
+        })
+    }
+    /// Select a target stage in a multi-stage Dockerfile.
+    pub fn build_stage(self, stage: impl Into<String>) -> Self {
+        let stage = stage.into();
+        self.build_options(|build| build.stage = Some(stage))
+    }
+}
+
 /// Settings for an image-based container.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContainerOptions {
     pub mounts: Vec<ContainerMount>,
+    pub build: Option<Box<DockerBuild>>,
     pub lifetime: ContainerLifetime,
     pub entrypoint: Option<String>,
     pub args: Vec<String>,
+    /// Logical databases created when a new data directory is initialized.
+    pub databases: Vec<String>,
+    /// Non-secret initialization SQL for secondary databases.
+    pub init_sql: String,
+    /// Integration-managed credentials which must survive reuse of the data directory.
+    pub data_password: Option<String>,
 }
 
 /// A volume or host path mounted at an absolute path in a container.
@@ -34,6 +98,8 @@ pub struct ContainerMount {
 pub enum MountSource {
     /// A named volume managed by the container runtime.
     Volume(String),
+    /// Resolved relative to the Host project, avoiding collisions between projects.
+    ProjectVolume(String),
     /// A host file or directory. The Host resolves relative paths at launch.
     Bind(PathBuf),
 }
@@ -50,10 +116,46 @@ impl ContainerOptions {
             self.args.iter().all(|arg| !arg.contains('\0')),
             "invalid argument on '{name}': arguments cannot contain NUL"
         );
+        if let Some(build) = &self.build {
+            ensure!(
+                [&build.context, &build.dockerfile].iter().all(|p| p
+                    .to_str()
+                    .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))),
+                "invalid Dockerfile or build context on '{name}'"
+            );
+            ensure!(
+                build
+                    .args
+                    .iter()
+                    .all(|(k, v)| !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0')),
+                "invalid build argument on '{name}'"
+            );
+            ensure!(
+                build
+                    .stage
+                    .as_deref()
+                    .is_none_or(|s| !s.trim().is_empty() && !s.contains('\0')),
+                "invalid build stage on '{name}'"
+            );
+        }
+        let mut databases = BTreeSet::new();
+        for db in &self.databases {
+            ensure!(
+                db.len() <= 63 && crate::parameter::valid_segment(db),
+                "invalid database name '{db}' on '{name}'"
+            );
+            ensure!(
+                databases.insert(db),
+                "duplicate database '{db}' on '{name}'"
+            );
+        }
         let mut targets = BTreeSet::new();
+        if !self.init_sql.is_empty() {
+            targets.insert(vec!["docker-entrypoint-initdb.d", "10-tanzanite.sql"]);
+        }
         for mount in &self.mounts {
             match &mount.source {
-                MountSource::Volume(volume) => {
+                MountSource::Volume(volume) | MountSource::ProjectVolume(volume) => {
                     let mut chars = volume.bytes();
                     ensure!(
                         chars.next().is_some_and(|c| c.is_ascii_alphanumeric())

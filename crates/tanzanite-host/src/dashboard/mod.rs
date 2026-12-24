@@ -29,6 +29,7 @@ use crate::control::{Action, Api, ResourceView};
 
 pub(super) struct Dashboard {
     listener: TcpListener,
+    collector: TcpListener,
     origin: String,
     open: bool,
 }
@@ -46,11 +47,19 @@ impl Dashboard {
             .await
             .context("bind local dashboard")?;
         let origin = format!("http://{}", listener.local_addr()?);
+        let collector = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .context("bind dashboard OTLP receiver")?;
         Ok(Some(Self {
             listener,
+            collector,
             origin,
             open,
         }))
+    }
+
+    pub(super) fn collector_address(&self) -> Result<std::net::SocketAddr> {
+        Ok(self.collector.local_addr()?)
     }
 
     pub(super) fn origin(&self) -> &str {
@@ -59,7 +68,7 @@ impl Dashboard {
 
     pub(super) async fn serve(self, api: Api, descriptor: &SessionDescriptor) -> Result<()> {
         let stop = api.stop.clone();
-        let redactor = api.parameters.redactor.clone();
+        let collector = telemetry::Collector::new(api.parameters.redactor.clone());
         let session = Session {
             api,
             id: descriptor.run_id.clone(),
@@ -78,9 +87,17 @@ impl Dashboard {
                 "/api/sessions/{id}/resources/{name}/{action}",
                 post(resource_action),
             )
+            .route(
+                "/api/sessions/{id}/resources/{name}/commands/{command}",
+                post(custom_command),
+            )
+            .route(
+                "/api/sessions/{id}/resources/{name}/input",
+                post(input).layer(axum::extract::DefaultBodyLimit::max(512)),
+            )
             .route("/api/sessions/{id}/stop", post(shutdown))
             .with_state(Arc::new(session))
-            .merge(telemetry::router(redactor))
+            .merge(collector.dashboard())
             .merge(ui::router())
             .layer(middleware::from_fn_with_state(
                 Arc::new(Access {
@@ -94,10 +111,10 @@ impl Dashboard {
         if self.open {
             tokio::spawn(open_browser(url));
         }
-        axum::serve(self.listener, routes)
-            .with_graceful_shutdown(stop.cancelled_owned())
-            .await
-            .context("dashboard server stopped")
+        tokio::select! {
+            result = axum::serve(self.listener, routes).with_graceful_shutdown(stop.clone().cancelled_owned()) => result.context("dashboard server stopped"),
+            result = axum::serve(self.collector, collector.ingestion()).with_graceful_shutdown(stop.cancelled_owned()) => result.context("OTLP receiver stopped")
+        }
     }
 }
 
@@ -236,6 +253,27 @@ async fn logs(
         .api
         .console(&q.name, q.source.as_deref(), q.follow)
         .await
+}
+
+async fn input(
+    State(session): State<Arc<Session>>,
+    Path((id, name)): Path<(String, String)>,
+    line: String,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if session.id != id {
+        return Err((StatusCode::NOT_FOUND, "unknown session".into()));
+    }
+    session.api.input(&name, &line)
+}
+
+async fn custom_command(
+    State(session): State<Arc<Session>>,
+    Path((id, name, command)): Path<(String, String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if session.id != id {
+        return Err((StatusCode::NOT_FOUND, "unknown session".into()));
+    }
+    session.api.invoke(&name, &command).await
 }
 
 async fn resource_action(

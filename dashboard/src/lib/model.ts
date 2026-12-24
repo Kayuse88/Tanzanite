@@ -23,12 +23,16 @@ export function workspace(session: Session) {
 
 export function transitioning(resource: Resource, action?: ResourceAction): Resource {
   if (!action) return resource;
+  if (typeof action !== 'string') {
+    return { ...resource, executing: action.command, actions: [], commands: [] };
+  }
   const state = { start: 'Starting', stop: 'Stopping', restart: 'Restarting' }[action];
   // Never carry the previous workload's probe result into a new generation.
   return {
     ...resource,
     state,
     actions: [],
+    commands: [],
     pid: null,
     message: null,
     health: undefined,
@@ -148,4 +152,21 @@ export function download(text: string, name: string) {
   link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+// Export only visible topology. Machine-generated node IDs keep resource names
+// such as "end" and "graph" from being interpreted as Mermaid keywords.
+export function mermaid(resources: Resource[]): string {
+  const ids = new Map(resources.map((r, i) => [r.name, 'r' + i]));
+  const lines = ['flowchart LR'];
+  for (const resource of resources) {
+    const label = resource.name.replace(/[^A-Za-z0-9_-]/g, (c) => '#' + c.charCodeAt(0) + ';');
+    lines.push('  ' + ids.get(resource.name) + '["' + label + '"]');
+  }
+  for (const r of resources) {
+    for (const dep of new Set(r.dependencies)) {
+      if (ids.has(dep)) lines.push('  ' + ids.get(r.name) + ' --> ' + ids.get(dep));
+    }
+  }
+  return lines.join('\n') + '\n';
 }

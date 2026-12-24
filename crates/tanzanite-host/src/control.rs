@@ -6,13 +6,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::{
+    stream::{self, BoxStream},
+    StreamExt, TryStreamExt,
+};
 use serde::{Deserialize, Serialize};
 use tanzanite::{
     sessions_dir, AppModel, ContainerLifetime, EnvValue, ResourceKindSpec, ResourceSpec,
@@ -27,7 +31,10 @@ pub(crate) use actions::{Action, Controls};
 
 #[derive(Clone)]
 pub(crate) struct Api {
+    pub ca: Option<Arc<[u8]>>,
+    pub collector: Option<std::net::SocketAddr>,
     pub parameters: Arc<crate::parameters::Parameters>,
+    pub inputs: Arc<crate::input::Inputs>,
     pub client: DcpClient,
     pub model: Arc<AppModel>,
     pub observed: Arc<Observation>,
@@ -40,6 +47,14 @@ pub(crate) fn router(api: Api, token: &str) -> Router {
     Router::new()
         .route("/v1/resources", get(resources))
         .route("/v1/resources/{name}/{action}", post(resource_action))
+        .route(
+            "/v1/resources/{name}/commands/{command}",
+            post(custom_command),
+        )
+        .route(
+            "/v1/resources/{name}/input",
+            post(input).layer(axum::extract::DefaultBodyLimit::max(512)),
+        )
         .route("/v1/logs/{name}", get(logs))
         .route("/v1/stop", post(stop))
         .with_state(api)
@@ -61,8 +76,14 @@ pub(crate) fn router(api: Api, token: &str) -> Router {
 #[derive(Serialize)]
 pub(crate) struct ResourceView {
     #[serde(flatten)]
-    status: ResourceStatus,
+    pub(crate) status: ResourceStatus,
     command: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    commands: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    interactive: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    replicas: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lifetime: Option<ContainerLifetime>,
     dependencies: BTreeSet<String>,
@@ -91,6 +112,17 @@ impl ResourceView {
         };
         Ok(Self {
             status: observed.status(spec)?,
+            commands: Vec::new(),
+            interactive: spec.interactive,
+            replicas: if spec.replicas > 1 {
+                observed
+                    .instances(spec)?
+                    .into_iter()
+                    .map(|s| (s.name, s.state))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
             command,
             lifetime,
             actions: &[],
@@ -123,6 +155,21 @@ async fn resources(
     State(api): State<Api>,
 ) -> Result<Json<Vec<ResourceView>>, (StatusCode, String)> {
     api.snapshot().map(Json)
+}
+
+async fn input(
+    State(api): State<Api>,
+    Path(name): Path<String>,
+    line: String,
+) -> Result<StatusCode, (StatusCode, String)> {
+    api.input(&name, &line)
+}
+
+async fn custom_command(
+    State(api): State<Api>,
+    Path((name, command)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    api.invoke(&name, &command).await
 }
 
 async fn resource_action(
@@ -168,26 +215,87 @@ impl Api {
     }
 
     pub(crate) async fn console(&self, name: &str, source: Option<&str>, follow: bool) -> Response {
-        let Some(spec) = self.model.resources.iter().find(|r| r.name == name) else {
+        let Some(spec) = self
+            .model
+            .resources
+            .iter()
+            .find(|r| r.name == name || r.instances().any(|n| n == name))
+        else {
             return (StatusCode::NOT_FOUND, format!("unknown resource '{name}'")).into_response();
         };
         let source = source.unwrap_or("stdout");
         if !matches!(source, "stdout" | "stderr") {
             return (StatusCode::BAD_REQUEST, "source must be stdout or stderr").into_response();
         }
-        match self.client.log(kind(spec), name, source, follow).await {
-            Ok(response) => (
-                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                Body::from_stream(self.parameters.redactor.stream(response)),
-            )
-                .into_response(),
-            Err(error) => (
-                StatusCode::BAD_GATEWAY,
-                self.parameters.redactor.redact(&error.to_string()),
-            )
-                .into_response(),
-        }
+        let grouped = spec.replicas > 1 && spec.name == name;
+        let instances = spec.instances().filter(|n| spec.name == name || n == name);
+        let streams = stream::iter(instances)
+            .map(|instance| async move {
+                let response = self
+                    .client
+                    .log(kind(spec), &instance, source, follow)
+                    .await?;
+                let stream = self.parameters.redactor.stream(response);
+                Ok::<_, anyhow::Error>(if grouped {
+                    labeled(&instance, stream)
+                } else {
+                    stream
+                })
+            })
+            .buffered(16)
+            .try_collect::<Vec<_>>()
+            .await;
+        let streams = match streams {
+            Ok(streams) => streams,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    self.parameters.redactor.redact(&error.to_string()),
+                )
+                    .into_response()
+            }
+        };
+        (
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            Body::from_stream(stream::select_all(streams)),
+        )
+            .into_response()
     }
+}
+
+type LogStream = BoxStream<'static, Result<Bytes, reqwest::Error>>;
+
+/// Add labels only after redacting each stream independently. Merge whole
+/// lines so a partial read cannot interleave output from another instance.
+/// Flush long unterminated lines periodically to keep buffering bounded.
+fn labeled(name: &str, source: LogStream) -> LogStream {
+    let state = (source.fuse(), format!("[{name}] "), Vec::new());
+    stream::try_unfold(state, |(mut source, prefix, mut pending)| async move {
+        let mut output = Vec::new();
+        while let Some(chunk) = source.try_next().await? {
+            for part in chunk.split_inclusive(|b| *b == b'\n') {
+                pending.extend_from_slice(part);
+                if pending.ends_with(b"\n") || pending.len() >= 64 * 1024 {
+                    output.extend_from_slice(prefix.as_bytes());
+                    output.append(&mut pending);
+                    if !output.ends_with(b"\n") {
+                        output.push(b'\n');
+                    }
+                }
+            }
+            if !output.is_empty() {
+                return Ok(Some((Bytes::from(output), (source, prefix, pending))));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        output.extend_from_slice(prefix.as_bytes());
+        output.append(&mut pending);
+        output.push(b'\n');
+        Ok(Some((Bytes::from(output), (source, prefix, pending))))
+    })
+    .boxed()
 }
 
 async fn stop(State(api): State<Api>) -> StatusCode {
@@ -221,6 +329,23 @@ mod tests {
     use super::*;
     use crate::Host;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn labels_only_whole_redacted_lines_in_group_output() {
+        let data = ["a sec", "ret", " here\nbe", "ta\nlast"]
+            .map(|part| Ok::<_, std::io::Error>(Bytes::from_static(part.as_bytes())));
+        let body = reqwest::Body::wrap_stream(stream::iter(data));
+        let response = reqwest::Response::from(axum::http::Response::new(body));
+        let mask = crate::redaction::Redactor::new(["secret".to_owned()]);
+        let output = labeled("api-2", mask.stream(response))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            output.concat(),
+            b"[api-2] a *** here\n[api-2] beta\n[api-2] last\n"
+        );
+    }
 
     #[test]
     fn discovery_exposes_provider_names_and_schemes_without_connection_strings() {

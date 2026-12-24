@@ -10,16 +10,21 @@
 //! # }
 //! ```
 
+mod certificates;
+mod compose;
 mod control;
 mod dashboard;
 mod dcp;
 mod discovery;
 mod environment;
 mod health;
+mod input;
 mod observe;
 mod parameters;
 mod redaction;
+mod running;
 mod runtime;
+pub use running::RunningApplication;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -28,10 +33,11 @@ use std::ops::{Deref, DerefMut};
 use anyhow::Result;
 use tanzanite::ProcessPreparation;
 pub use tanzanite::{
-    expr, AppModel, Container, ContainerLifetime, ContainerMount, ContainerOptions, EndpointRef,
-    EndpointTarget, EnvValue, HealthCheck, HealthCheckContext, HealthReport, HealthStatus,
-    MountSource, Parameter, ParameterKind, ParameterSpec, Process, ReferenceExpression, Resource,
-    ResourceBuilder, ResourceRef, ServiceReference,
+    expr, AppModel, Container, ContainerLifetime, ContainerMount, ContainerOptions, Database,
+    DockerBuild, Dockerfile, EndpointRef, EndpointTarget, EnvValue, HealthCheck,
+    HealthCheckContext, HealthPolicy, HealthReport, HealthStatus, MountSource, OtlpProtocol,
+    Parameter, ParameterKind, ParameterSpec, Process, ReferenceExpression, Resource,
+    ResourceBuilder, ResourceContext, ResourceEvent, ResourceRef, ResourceStatus, ServiceReference,
 };
 
 /// Declare local resources and their dependencies before building an application.
@@ -117,7 +123,16 @@ impl Application {
 
     /// Prepare the registered projects and run the application in a DCP session.
     pub async fn run(self) -> Result<()> {
+        if let Some(dir) = std::env::var_os("TANZANITE_PUBLISH_DIR") {
+            return compose::from_cli(&self, std::path::Path::new(&dir)).await;
+        }
         runtime::run(self).await
+    }
+
+    /// Write compose.yaml and a redacted .env.example without preparing
+    /// executables, resolving credentials or contacting DCP.
+    pub fn publish(&self, directory: impl AsRef<std::path::Path>) -> Result<std::path::PathBuf> {
+        compose::publish(self, directory.as_ref())
     }
 }
 

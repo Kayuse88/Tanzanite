@@ -1,4 +1,5 @@
-export type ResourceAction = 'start' | 'stop' | 'restart';
+export type LifecycleAction = 'start' | 'stop' | 'restart';
+export type ResourceAction = LifecycleAction | { command: string };
 export type HealthStatus = 'Checking' | 'Healthy' | 'Degraded' | 'Unhealthy';
 
 export interface Resource {
@@ -8,7 +9,11 @@ export interface Resource {
   state: string;
   health?: HealthStatus;
   health_message?: string;
-  actions: ResourceAction[];
+  actions: LifecycleAction[];
+  commands?: string[];
+  executing?: string;
+  interactive?: boolean;
+  replicas?: Record<string, string>;
   generation?: number;
   pid: number | null;
   endpoints: Record<string, string>;
@@ -53,6 +58,10 @@ export interface Metric {
   unit: string;
   time: number;
   value: number;
+  distribution?: {
+    unit: string;
+    buckets: { lower: number | null; upper: number | null; count: number }[];
+  };
   attributes: Attributes;
 }
 export interface Telemetry {

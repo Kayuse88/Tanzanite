@@ -13,7 +13,7 @@ def published_checksum(name, version):
     # All Tanzanite crates use the four-or-more-character sparse index layout.
     url = f"https://index.crates.io/{name[:2]}/{name[2:4]}/{name}"
     request = urllib.request.Request(url, headers={
-        "User-Agent": "Tanzanite release (https://github.com/Kayuse88/Tanzanite)"
+        "User-Agent": "Tanzanite release (https://github.com/Kayuse88/tanzanite)"
     })
     with urllib.request.urlopen(request, timeout=30) as response:
         for line in response:

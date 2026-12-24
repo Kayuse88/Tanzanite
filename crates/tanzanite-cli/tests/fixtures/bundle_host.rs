@@ -11,7 +11,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::write("observed-dcp.txt", dcp.to_str().unwrap())?;
 
     let app = tanzanite_host::Host::new();
-    app.add_rust_app("worker", "worker/Cargo.toml");
+    let worker = app.add_rust_app("worker", "worker/Cargo.toml")
+        .command("report", |ctx| async move {
+            fs::write("report.txt", ctx.status.state)?;
+            Ok(())
+        });
+    if cfg!(unix) {
+        worker.interactive();
+    }
     app.run().await?;
     Ok(())
 }

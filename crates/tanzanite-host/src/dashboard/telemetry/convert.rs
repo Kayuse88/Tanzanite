@@ -60,11 +60,36 @@ pub(super) fn decode(
     bytes: &[u8],
     mask: &Redactor,
 ) -> Result<Vec<Record>, StatusCode> {
+    let batch = match signal {
+        Signal::Logs => Batch::Logs(request(
+            binary,
+            bytes,
+            &["resourceLogs", "scopeLogs", "logRecords"],
+        )?),
+        Signal::Traces => Batch::Traces(request(
+            binary,
+            bytes,
+            &["resourceSpans", "scopeSpans", "spans"],
+        )?),
+        Signal::Metrics => Batch::Metrics(request(
+            binary,
+            bytes,
+            &["resourceMetrics", "scopeMetrics", "metrics"],
+        )?),
+    };
+    project(batch, mask)
+}
+
+pub(super) enum Batch {
+    Logs(ExportLogsServiceRequest),
+    Traces(ExportTraceServiceRequest),
+    Metrics(ExportMetricsServiceRequest),
+}
+
+pub(super) fn project(batch: Batch, mask: &Redactor) -> Result<Vec<Record>, StatusCode> {
     let mut out = Vec::new();
-    match signal {
-        Signal::Logs => {
-            let batch: ExportLogsServiceRequest =
-                request(binary, bytes, &["resourceLogs", "scopeLogs", "logRecords"])?;
+    match batch {
+        Batch::Logs(batch) => {
             for group in batch.resource_logs {
                 let service = service_name(group.resource, mask);
                 for row in group.scope_logs.into_iter().flat_map(|s| s.log_records) {
@@ -72,9 +97,7 @@ pub(super) fn decode(
                 }
             }
         }
-        Signal::Traces => {
-            let batch: ExportTraceServiceRequest =
-                request(binary, bytes, &["resourceSpans", "scopeSpans", "spans"])?;
+        Batch::Traces(batch) => {
             for group in batch.resource_spans {
                 let service = service_name(group.resource, mask);
                 for row in group.scope_spans.into_iter().flat_map(|s| s.spans) {
@@ -82,16 +105,12 @@ pub(super) fn decode(
                 }
             }
         }
-        Signal::Metrics => {
-            let batch: ExportMetricsServiceRequest = request(
-                binary,
-                bytes,
-                &["resourceMetrics", "scopeMetrics", "metrics"],
-            )?;
+        Batch::Metrics(batch) => {
+            let mut remaining_buckets = super::BUCKET_CAPACITY;
             for group in batch.resource_metrics {
                 let service = service_name(group.resource, mask);
                 for row in group.scope_metrics.into_iter().flat_map(|s| s.metrics) {
-                    metrics(&service, row, &mut out, mask)?;
+                    metrics(&service, row, &mut out, mask, &mut remaining_buckets)?;
                 }
             }
         }
@@ -282,38 +301,60 @@ fn metrics(
     metric: Metric,
     out: &mut Vec<Record>,
     mask: &Redactor,
+    remaining_buckets: &mut usize,
 ) -> Result<(), StatusCode> {
     let name = mask.redact(&metric.name);
     let name = text(&name, 256);
     let unit = mask.redact(&metric.unit);
     let unit = text(&unit, 64);
-    let mut point = |time: f64, attrs: &[KeyValue], name: &str, unit: &str, value: f64| {
+    let mut point = |time: f64,
+                     attrs: &[KeyValue],
+                     name: &str,
+                     unit: &str,
+                     value: f64,
+                     buckets: Option<Value>| {
         if !value.is_finite() {
             return Ok(());
         }
-        let value = json!({
+        let mut value = json!({
             "service": service, "time": time, "name": name, "unit": unit,
             "value": value, "attributes": attributes(attrs, mask)
         });
+        if let Some(buckets) = buckets {
+            value["distribution"] = buckets;
+        }
         push(out, Record { time, value })
     };
-    let mut distribution = |ts, attrs: &[KeyValue], flags: u32, count: u64, sum: Option<f64>| {
-        if flags & 1 != 0 {
-            return Ok(());
-        }
-        let time = milliseconds(ts);
-        point(time, attrs, &format!("{name}.count"), "1", count as f64)?;
-        if let Some(sum) = sum.filter(|_| count != 0) {
+    let mut distribution =
+        |ts, attrs: &[KeyValue], flags: u32, count: u64, sum: Option<f64>, buckets: Vec<Value>| {
+            if flags & 1 != 0 {
+                return Ok(());
+            }
+            *remaining_buckets = remaining_buckets
+                .checked_sub(buckets.len())
+                .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+            let time = milliseconds(ts);
+            let data = (!buckets.is_empty()).then(|| json!({"unit":unit,"buckets":buckets}));
             point(
                 time,
                 attrs,
-                &format!("{name}.mean"),
-                unit,
-                sum / count as f64,
+                &format!("{name}.count"),
+                "1",
+                count as f64,
+                data,
             )?;
-        }
-        Ok::<_, StatusCode>(())
-    };
+            if let Some(sum) = sum.filter(|_| count != 0) {
+                point(
+                    time,
+                    attrs,
+                    &format!("{name}.mean"),
+                    unit,
+                    sum / count as f64,
+                    None,
+                )?;
+            }
+            Ok::<_, StatusCode>(())
+        };
     match metric.data {
         Some(Data::Gauge(Gauge { data_points }) | Data::Sum(Sum { data_points, .. })) => {
             for p in data_points {
@@ -332,17 +373,34 @@ fn metrics(
                     name,
                     unit,
                     value,
+                    None,
                 )?;
             }
         }
         Some(Data::Histogram(series)) => {
             for p in series.data_points {
-                distribution(p.time_unix_nano, &p.attributes, p.flags, p.count, p.sum)?;
+                let buckets = explicit_buckets(&p.explicit_bounds, &p.bucket_counts, p.count)?;
+                distribution(
+                    p.time_unix_nano,
+                    &p.attributes,
+                    p.flags,
+                    p.count,
+                    p.sum,
+                    buckets,
+                )?;
             }
         }
         Some(Data::ExponentialHistogram(series)) => {
             for p in series.data_points {
-                distribution(p.time_unix_nano, &p.attributes, p.flags, p.count, p.sum)?;
+                let buckets = exponential_buckets(&p)?;
+                distribution(
+                    p.time_unix_nano,
+                    &p.attributes,
+                    p.flags,
+                    p.count,
+                    p.sum,
+                    buckets,
+                )?;
             }
         }
         Some(Data::Summary(series)) => {
@@ -353,10 +411,85 @@ fn metrics(
                     p.flags,
                     p.count,
                     Some(p.sum),
+                    Vec::new(),
                 )?;
             }
         }
         None => {}
     }
     Ok(())
+}
+
+// Keep one distribution on the count data point, preserving the existing
+// count/mean series and their timestamps. None denotes an open-ended bound.
+const MAX_BUCKETS: usize = 512;
+
+fn explicit_buckets(bounds: &[f64], counts: &[u64], total: u64) -> Result<Vec<Value>, StatusCode> {
+    if counts.is_empty() && bounds.is_empty() {
+        return Ok(Vec::new());
+    }
+    if counts.len() > MAX_BUCKETS {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    if counts.len() != bounds.len() + 1
+        || bounds.iter().any(|v| !v.is_finite())
+        || bounds.windows(2).any(|w| w[0] >= w[1])
+        || counts.iter().try_fold(0u64, |a, b| a.checked_add(*b)) != Some(total)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(counts
+        .iter()
+        .enumerate()
+        .map(|(i, count)| {
+            let lower = i.checked_sub(1).and_then(|index| bounds.get(index));
+            json!({"lower":lower,"upper":bounds.get(i),"count":count})
+        })
+        .collect())
+}
+
+fn exponential_buckets(
+    p: &opentelemetry_proto::tonic::metrics::v1::ExponentialHistogramDataPoint,
+) -> Result<Vec<Value>, StatusCode> {
+    if p.positive.is_none() && p.negative.is_none() && p.zero_count == 0 {
+        return Ok(Vec::new());
+    }
+    let size = [&p.negative, &p.positive]
+        .into_iter()
+        .flatten()
+        .map(|b| b.bucket_counts.len())
+        .sum::<usize>();
+    if size + 1 > MAX_BUCKETS {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    if !(-10..=20).contains(&p.scale) || p.zero_threshold < 0.0 || !p.zero_threshold.is_finite() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut result = Vec::new();
+    let mut total = p.zero_count;
+    let step = 2f64.powi(-p.scale);
+    for (side, negative) in [(&p.negative, true), (&p.positive, false)] {
+        if !negative {
+            result.push(
+                json!({"lower":-p.zero_threshold,"upper":p.zero_threshold,"count":p.zero_count}),
+            );
+        }
+        if let Some(side) = side {
+            for (i, count) in side.bucket_counts.iter().enumerate() {
+                let index = f64::from(side.offset) + i as f64;
+                let lo = (index * step).exp2().max(p.zero_threshold);
+                let hi = ((index + 1.0) * step).exp2();
+                let (lower, upper) = if negative { (-hi, -lo) } else { (lo, hi) };
+                result.push(json!({"lower":lower,"upper":upper,"count":count}));
+                total = total.checked_add(*count).ok_or(StatusCode::BAD_REQUEST)?;
+            }
+        }
+        if negative {
+            result.reverse();
+        }
+    }
+    if total != p.count {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(result)
 }

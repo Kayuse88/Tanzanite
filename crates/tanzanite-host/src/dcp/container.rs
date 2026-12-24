@@ -14,13 +14,80 @@ use super::{network, DcpClient, Kind};
 
 /// The Host passes its canonical package directory. Keep the engine name stable
 /// across runs and distinguish identically named resources in other projects.
-pub(super) fn host_id(host: &Path) -> String {
+pub(crate) fn host_id(host: &Path) -> String {
     let digest = Sha256::digest(host.as_os_str().as_encoded_bytes());
     format!("{digest:x}")[..16].to_owned()
 }
 
+/// Database images run their initialization scripts as an unprivileged user.
+/// Persistent containers can restart after the session's temporary files vanish.
+pub(crate) fn prepare_initialization(
+    model: &mut tanzanite::AppModel,
+    host: &Path,
+    session: &Path,
+) -> Result<()> {
+    for resource in &mut model.resources {
+        let persistent = resource.is_persistent_container();
+        let ResourceKindSpec::Container { options, .. } = &mut resource.kind else {
+            continue;
+        };
+        if options.init_sql.is_empty() {
+            continue;
+        }
+        let directory = if persistent {
+            let stable = crate::parameters::data_dir()?
+                .join("initialization")
+                .join(host_id(host));
+            tanzanite::cache::private_dir(&stable)?;
+            stable
+        } else {
+            session.to_owned()
+        };
+        let path = initialize_sql(&directory, &options.init_sql)?;
+        options.mounts.push(ContainerMount {
+            source: MountSource::Bind(path),
+            target: "/docker-entrypoint-initdb.d/10-tanzanite.sql".into(),
+            read_only: true,
+        });
+    }
+    Ok(())
+}
+
+fn initialize_sql(dir: &Path, sql: &str) -> Result<std::path::PathBuf> {
+    use std::io::Write;
+    let hash = Sha256::digest(sql.as_bytes());
+    let path = dir.join(format!("databases-{hash:x}.sql"));
+    if !path.try_exists()? {
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(sql.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
+        match temp.persist_noclobber(&path) {
+            Ok(_) => (),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.error.into()),
+        }
+    }
+    let meta = std::fs::symlink_metadata(&path)?;
+    anyhow::ensure!(
+        meta.is_file()
+            && !tanzanite::cache::is_link(&meta)
+            && meta.len() == sql.len() as u64
+            && std::fs::read_to_string(&path)? == sql,
+        "invalid database initialization script"
+    );
+    Ok(path)
+}
+
 fn volume_mount(mount: &ContainerMount, host: &Path) -> Result<Value> {
     let (kind, source) = match &mount.source {
+        MountSource::ProjectVolume(name) => {
+            ("volume", format!("tanzanite-{}-{name}", host_id(host)))
+        }
         MountSource::Volume(name) => ("volume", name.clone()),
         MountSource::Bind(path) => {
             let source = host.join(path);
@@ -43,15 +110,14 @@ fn volume_mount(mount: &ContainerMount, host: &Path) -> Result<Value> {
     }))
 }
 
-pub(crate) struct ContainerRequest<'a> {
-    name: &'a str,
+pub(crate) struct ContainerRequest {
     producers: Vec<Value>,
     spec: Value,
 }
 
-impl<'a> ContainerRequest<'a> {
+impl ContainerRequest {
     pub(crate) fn prepare(
-        resource: &'a ResourceSpec,
+        resource: &ResourceSpec,
         host: &Path,
         env: &[(String, String)],
         network: Option<&str>,
@@ -76,6 +142,30 @@ impl<'a> ContainerRequest<'a> {
             .map(|p| json!({"containerPort":p,"hostIP":"127.0.0.1","protocol":"TCP"}))
             .collect();
         let mut spec = json!({"image":image, "ports":bindings, "env":env_vars(env)});
+        if let Some(build) = &options.build {
+            let context = host
+                .join(&build.context)
+                .canonicalize()
+                .with_context(|| format!("resolve Docker build context for '{name}'"))?;
+            let file = context
+                .join(&build.dockerfile)
+                .canonicalize()
+                .with_context(|| format!("resolve Dockerfile for '{name}'"))?;
+            anyhow::ensure!(
+                context.is_dir() && file.is_file(),
+                "expected a build directory and Dockerfile for '{name}'"
+            );
+            let args: Vec<_> = build
+                .args
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            spec["build"] = json!({"context":context, "dockerfile":file, "args":env_vars(&args)});
+            spec["image"] = json!(format!("tanzanite-{}-{name}:local", host_id(host)));
+            if let Some(stage) = &build.stage {
+                spec["build"]["stage"] = json!(stage);
+            }
+        }
         if resource.is_persistent_container() {
             spec["persistent"] = json!(true);
             spec["containerName"] = json!(format!("tanzanite-{name}-{}", host_id(host)));
@@ -100,16 +190,12 @@ impl<'a> ContainerRequest<'a> {
         if let Some(network) = network {
             spec["networks"] = json!([{"name": network, "aliases": [network::alias(name)]}]);
         }
-        Ok(Self {
-            name,
-            producers,
-            spec,
-        })
+        Ok(Self { producers, spec })
     }
 
-    pub(crate) async fn register(self, client: &DcpClient) -> Result<()> {
+    pub(crate) async fn register(self, client: &DcpClient, instance: &str) -> Result<()> {
         client
-            .create(Kind::Container, self.name, &self.producers, self.spec)
+            .create(Kind::Container, instance, &self.producers, self.spec)
             .await
     }
 }
@@ -118,6 +204,17 @@ impl<'a> ContainerRequest<'a> {
 mod tests {
     use super::*;
     use crate::{ContainerLifetime, Host};
+
+    #[test]
+    fn shared_sql_is_immutable_and_checked_before_each_use() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = initialize_sql(dir.path(), "CREATE DATABASE one;")?;
+        assert_eq!(path, initialize_sql(dir.path(), "CREATE DATABASE one;")?);
+        assert_ne!(path, initialize_sql(dir.path(), "CREATE DATABASE two;")?);
+        std::fs::write(path, "changed")?;
+        assert!(initialize_sql(dir.path(), "CREATE DATABASE one;").is_err());
+        Ok(())
+    }
 
     #[test]
     fn session_defaults_leave_the_image_command_and_engine_name_alone() {

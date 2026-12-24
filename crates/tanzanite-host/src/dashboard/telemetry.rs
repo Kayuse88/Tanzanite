@@ -1,5 +1,6 @@
-//! Local OTLP/HTTP receiver. Each dashboard keeps its own short history.
+//! Local OTLP/HTTP and OTLP/gRPC receivers. Each dashboard keeps its own short history.
 mod convert;
+mod grpc;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +23,9 @@ use crate::redaction::Redactor;
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const CAPACITY: usize = 2_000;
+// A compact binary histogram can expand to hundreds of JSON objects.
+// Bound both a single export and the retained distributions across exports.
+const BUCKET_CAPACITY: usize = 32_768;
 const JSON: &str = "application/json";
 const PROTOBUF: &str = "application/x-protobuf";
 
@@ -30,7 +34,32 @@ struct Record {
     value: Value,
 }
 
-type History = VecDeque<Arc<Record>>;
+impl Record {
+    fn buckets(&self) -> usize {
+        self.value
+            .get("distribution")
+            .and_then(|d| d.get("buckets"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    }
+}
+
+#[derive(Clone, Default)]
+struct History {
+    rows: VecDeque<Arc<Record>>,
+    buckets: usize,
+}
+
+impl History {
+    fn push(&mut self, record: Record) {
+        self.buckets += record.buckets();
+        self.rows.push_back(Arc::new(record));
+        while self.rows.len() > CAPACITY || self.buckets > BUCKET_CAPACITY {
+            self.buckets -= self.rows.pop_front().expect("nonempty history").buckets();
+        }
+    }
+}
+
 type Shared = Arc<Mutex<Store>>;
 
 #[derive(Clone, Default)]
@@ -40,13 +69,44 @@ struct Store {
     metrics: History,
 }
 
-pub(super) fn router(redactor: Redactor) -> Router {
-    Router::new()
-        .route("/api/telemetry", get(snapshot))
-        .route("/v1/{signal}", post(receive))
-        .layer(Extension(redactor))
-        .layer(DefaultBodyLimit::max(MAX_BYTES))
-        .with_state(Shared::default())
+/// Both transports write to the same bounded histories. The listener forwarded
+/// to containers has no access to snapshots or to dashboard/control routes.
+#[derive(Clone)]
+pub(super) struct Collector {
+    store: Shared,
+    redactor: Redactor,
+}
+
+impl Collector {
+    pub fn new(redactor: Redactor) -> Self {
+        Self {
+            store: Shared::default(),
+            redactor,
+        }
+    }
+
+    pub fn dashboard(&self) -> Router {
+        Router::new()
+            .route("/api/telemetry", get(snapshot))
+            .with_state(self.store.clone())
+            .merge(self.http())
+    }
+
+    fn http(&self) -> Router {
+        Router::new()
+            .route("/v1/{signal}", post(receive))
+            .layer(Extension(self.redactor.clone()))
+            .layer(DefaultBodyLimit::max(MAX_BYTES))
+            .with_state(self.store.clone())
+    }
+    pub fn ingestion(&self) -> Router {
+        self.http().merge(grpc::routes(self.clone()))
+    }
+}
+
+#[cfg(test)]
+fn router(redactor: Redactor) -> Router {
+    Collector::new(redactor).dashboard()
 }
 
 #[derive(Deserialize)]
@@ -74,7 +134,7 @@ async fn snapshot(
     let data = store.lock().unwrap().clone();
     tokio::task::spawn_blocking(move || {
         fn recent(series: &History, since: f64) -> Vec<&Value> {
-            let mut rows: Vec<_> = series.iter().filter(|row| row.time >= since).collect();
+            let mut rows: Vec<_> = series.rows.iter().filter(|row| row.time >= since).collect();
             rows.sort_by(|a, b| a.time.total_cmp(&b.time));
             rows.into_iter().map(|row| &row.value).collect()
         }
@@ -182,6 +242,15 @@ async fn receive(
             });
         }
     };
+    commit(&store, signal, batch);
+    Ok(if binary {
+        ([(header::CONTENT_TYPE, PROTOBUF)], ()).into_response()
+    } else {
+        ([(header::CONTENT_TYPE, JSON)], "{}").into_response()
+    })
+}
+
+fn commit(store: &Shared, signal: Signal, batch: Vec<Record>) {
     // Commit only complete batches. Eviction uses arrival order even if clocks differ.
     let mut data = store.lock().unwrap();
     let history = match signal {
@@ -190,14 +259,6 @@ async fn receive(
         Signal::Metrics => &mut data.metrics,
     };
     for row in batch {
-        if history.len() == CAPACITY {
-            history.pop_front();
-        }
-        history.push_back(Arc::new(row));
+        history.push(row);
     }
-    Ok(if binary {
-        ([(header::CONTENT_TYPE, PROTOBUF)], ()).into_response()
-    } else {
-        ([(header::CONTENT_TYPE, JSON)], "{}").into_response()
-    })
 }

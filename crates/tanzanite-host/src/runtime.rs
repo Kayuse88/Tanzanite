@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use crate::dcp::{ContainerRequest, DcpSession, DcpStartCancelled, Kind};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use futures_util::{future, stream, TryStreamExt};
+use futures_util::{future, stream, FutureExt, TryStreamExt};
 use tanzanite::{
-    AppModel, HealthStatus, ResourceKindSpec, ResourceLifecycle, ResourceSpec, ResourceStatus,
-    SessionDescriptor,
+    AppModel, HealthStatus, ResourceContext, ResourceEvent, ResourceKindSpec, ResourceLifecycle,
+    ResourceSpec, ResourceStatus, SessionDescriptor,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -28,16 +28,37 @@ use tanzanite::service_name;
 
 pub(crate) async fn run(app: Application) -> Result<()> {
     // Fail before polling preparations or starting DCP when inputs are missing.
-    let parameters = Arc::new(Parameters::resolve(&app.model.parameters)?);
-    run_session(app, parameters.clone())
+    let parameters = Arc::new(Parameters::for_model(&app.model)?);
+    run_session(app, parameters.clone(), CancellationToken::new(), None)
         .await
         .map_err(|error| parameters.sanitize_error(error))
 }
 
-async fn run_session(app: Application, parameters: Arc<Parameters>) -> Result<()> {
-    let run_id = match env::var("TANZANITE_RUN_ID") {
-        Ok(id) => Uuid::parse_str(&id).context("invalid TANZANITE_RUN_ID")?,
-        Err(_) => Uuid::new_v4(),
+pub(crate) async fn start(
+    app: Application,
+    stop: CancellationToken,
+    ready: tokio::sync::oneshot::Sender<Api>,
+) -> Result<()> {
+    let parameters = Arc::new(Parameters::for_model(&app.model)?);
+    run_session(app, parameters.clone(), stop, Some(ready))
+        .await
+        .map_err(|error| parameters.sanitize_error(error))
+}
+
+async fn run_session(
+    app: Application,
+    parameters: Arc<Parameters>,
+    stop: CancellationToken,
+    ready: Option<tokio::sync::oneshot::Sender<Api>>,
+) -> Result<()> {
+    let background = ready.is_some();
+    let run_id = if background {
+        Uuid::new_v4()
+    } else {
+        match env::var("TANZANITE_RUN_ID") {
+            Ok(id) => Uuid::parse_str(&id).context("invalid TANZANITE_RUN_ID")?,
+            Err(_) => Uuid::new_v4(),
+        }
     };
     let current = tanzanite::host_path(".")?
         .canonicalize()
@@ -52,15 +73,27 @@ async fn run_session(app: Application, parameters: Arc<Parameters>) -> Result<()
     ensure!(deadline > 0, "resource startup timeout must be positive");
     let deadline = Duration::from_secs(deadline);
 
-    let stop = CancellationToken::new();
-    let mut signals = signals(stop.clone())?;
+    let mut signals = if background {
+        tokio::task::JoinSet::new()
+    } else {
+        signals(stop.clone())?
+    };
     let mut model = tokio::select! {
         biased;
         _ = stop.cancelled() => return Ok(()),
         result = prepare(app, &current) => result?,
     };
 
-    let dashboard = Dashboard::bind(&model).await?;
+    let certificates = crate::certificates::provision(&mut model)?;
+    let dashboard = if background {
+        None
+    } else {
+        Dashboard::bind(&model).await?
+    };
+    let collector = dashboard
+        .as_ref()
+        .map(Dashboard::collector_address)
+        .transpose()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let descriptor = SessionDescriptor {
         run_id: run_id.to_string(),
@@ -69,6 +102,9 @@ async fn run_session(app: Application, parameters: Arc<Parameters>) -> Result<()
         token: Uuid::new_v4().to_string(),
         pid: std::process::id(),
     };
+    if let Some(addr) = collector {
+        crate::environment::otlp(&mut model, addr);
+    }
     crate::environment::configure_processes(
         &mut model,
         &descriptor.run_id,
@@ -85,6 +121,7 @@ async fn run_session(app: Application, parameters: Arc<Parameters>) -> Result<()
         directory_builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let directory = directory_builder.tempdir()?;
+    crate::dcp::prepare_initialization(&mut model, &current, directory.path())?;
     let needs_containers = model
         .resources
         .iter()
@@ -115,15 +152,20 @@ async fn run_session(app: Application, parameters: Arc<Parameters>) -> Result<()
     let execution = async {
         let _watches = observed.start(&client, &model);
         let api = Api {
+            collector,
+            ca: certificates.as_ref().map(|tls| tls.ca.clone()),
             parameters: parameters.clone(),
             client: client.clone(),
             model: model.clone(),
             observed: observed.clone(),
             controls: Arc::new(Controls::default()),
+            inputs: Arc::new(crate::input::Inputs::default()),
             stop: stop.clone(),
         };
         let router = router(api.clone(), &descriptor.token);
-        registration = Some(Registration::publish(&descriptor)?);
+        if !background {
+            registration = Some(Registration::publish(&descriptor)?);
+        }
         eprintln!("Tanzanite session {run_id}");
         let dashboard_server = async {
             match dashboard {
@@ -140,10 +182,10 @@ async fn run_session(app: Application, parameters: Arc<Parameters>) -> Result<()
             biased;
             _ = stop.cancelled() => Ok(()),
             result = dashboard_server => result,
-            result = run_resources(&api, &current, deadline, run_id) => result,
+            result = run_resources(&api, &current, deadline, run_id, ready) => result,
             result = server => result,
             result = monitor(&mut dcp) => result,
-            signal = signals.join_next() => match signal {
+            signal = signals.join_next(), if !background => match signal {
                 Some(Ok(Ok(()))) => Ok(()),
                 Some(Ok(Err(error))) => Err(error),
                 Some(Err(error)) => Err(error.into()),
@@ -154,7 +196,26 @@ async fn run_session(app: Application, parameters: Arc<Parameters>) -> Result<()
     .await;
 
     stop.cancel();
+    // Hook failures must never prevent DCP teardown.
+    let live = model
+        .resources
+        .iter()
+        .rev()
+        .filter(|r| {
+            !r.hooks.is_empty()
+                && !r.is_persistent_container()
+                && observed
+                    .status(r)
+                    .is_ok_and(|s| s.state.eq_ignore_ascii_case("running"))
+        })
+        .collect::<Vec<_>>();
+    let stopping = shutdown_hooks(&live, &observed, ResourceEvent::Stopping, deadline).await;
     let cleanup = dcp.shutdown().await;
+    let stopped = if cleanup.is_ok() {
+        shutdown_hooks(&live, &observed, ResourceEvent::Stopped, deadline).await
+    } else {
+        Ok(())
+    };
     drop(registration);
     if let Err(error) = cleanup {
         let path = directory.keep();
@@ -174,7 +235,24 @@ async fn run_session(app: Application, parameters: Arc<Parameters>) -> Result<()
             path.display()
         ));
     }
-    execution
+    execution.and(stopping).and(stopped)
+}
+
+async fn shutdown_hooks(
+    live: &[&ResourceSpec],
+    observed: &Observation,
+    event: ResourceEvent,
+    deadline: Duration,
+) -> Result<()> {
+    timeout(deadline, async {
+        let mut result = Ok(());
+        for spec in live {
+            result = result.and(emit(spec, observed, event).await);
+        }
+        result
+    })
+    .await
+    .context("shutdown hook deadline exceeded")?
 }
 
 async fn prepare(app: Application, current: &Path) -> Result<AppModel> {
@@ -264,7 +342,13 @@ fn signals(stop: CancellationToken) -> Result<tokio::task::JoinSet<Result<()>>> 
     Ok(tasks)
 }
 
-async fn run_resources(api: &Api, current: &Path, deadline: Duration, run_id: Uuid) -> Result<()> {
+async fn run_resources(
+    api: &Api,
+    current: &Path,
+    deadline: Duration,
+    run_id: Uuid,
+    ready: Option<tokio::sync::oneshot::Sender<Api>>,
+) -> Result<()> {
     let mut discovery = Discovery::default();
     let (model, client, observed) = (&api.model, &api.client, &api.observed);
     let (pre_start, scheduled): (Vec<_>, Vec<_>) = model
@@ -289,55 +373,126 @@ async fn run_resources(api: &Api, current: &Path, deadline: Duration, run_id: Uu
     .context("timed out creating DCP services")??;
     timeout(
         deadline,
-        discovery.provision(model, client, observed, run_id, current),
+        discovery.provision(model, client, observed, run_id, current, api.collector),
     )
     .await
     .context("timed out preparing DCP container network and tunnels")??;
     let discovery = &discovery;
     // A task with dependencies participates in the same graph as services.
     // Keep the probes alive during startup, normal operation and restarts.
-    let _checks = crate::health::start(model, observed)?;
+    let _checks = crate::health::start(model, observed, api.ca.as_deref())?;
     // Report failures in completion order, even in large graphs where a
     // dependent waiting on a failed migration is declared ahead of the task.
-    stream::iter(scheduled.iter().copied().map(Ok))
-        .try_for_each_concurrent(None, |r| async move {
-            timeout(deadline, launch_one(r, api, current, None, discovery))
-                .await
-                .map_err(|_| startup_timeout(r, &api.model, observed, deadline))?
-                .with_context(|| format!("starting resource '{}'", r.name))
-        })
-        .await?;
+    let deferred = model.deferred_resources();
+    stream::iter(
+        scheduled
+            .iter()
+            .copied()
+            .filter(|s| !deferred.contains(s.name.as_str()))
+            .map(Ok),
+    )
+    .try_for_each_concurrent(None, |r| async move {
+        timeout(deadline, launch_one(r, api, current, None, discovery))
+            .await
+            .map_err(|_| startup_timeout(r, &api.model, observed, deadline))?
+            .with_context(|| format!("starting resource '{}'", r.name))
+    })
+    .await?;
 
     // The Host owns in-flight commands. Disconnecting an HTTP client cannot
     // interrupt a restart, and shutdown drops all workers before DCP cleanup.
     let workers = scheduled
         .into_iter()
-        .filter(|r| r.lifecycle == ResourceLifecycle::Service)
         .map(|spec| {
-            let mut commands = api.controls.register(&spec.name);
+            let deferred_start = deferred.contains(spec.name.as_str()) && !spec.explicit_start;
+            let mut commands = if !deferred_start && spec.lifecycle == ResourceLifecycle::Service {
+                Some(api.controls.register(&spec.name))
+            } else {
+                None
+            };
             async move {
-                while let Some(command) = commands.recv().await {
-                    let operation = apply_action(command.action, spec, api, current, discovery);
-                    let result = timeout(deadline, operation).await.unwrap_or_else(|_| {
-                        if command.action == Action::Stop {
-                            Err(anyhow!(
-                                "timed out after {}s stopping resource '{}'",
-                                deadline.as_secs(),
-                                spec.name
-                            ))
-                        } else {
-                            Err(startup_timeout(spec, model, observed, deadline))
-                        }
-                    });
-                    api.controls.finish(&spec.name);
-                    let _ = command.reply.send(result);
+                if deferred_start {
+                    // Time spent waiting for a human to press Start does not consume
+                    // the workload's startup deadline.
+                    wait_for_dependencies(spec, model, observed, false).await?;
+                    timeout(deadline, launch_one(spec, api, current, None, discovery))
+                        .await
+                        .map_err(|_| startup_timeout(spec, model, observed, deadline))??;
+                    if spec.lifecycle == ResourceLifecycle::Service {
+                        commands = Some(api.controls.register(&spec.name));
+                    }
                 }
+                if let Some(mut commands) = commands {
+                    while let Some(command) = commands.recv().await {
+                        let operation = apply_action(command.action, spec, api, current, discovery);
+                        let result = timeout(deadline, operation).await.unwrap_or_else(|_| {
+                            match command.action {
+                                Action::Stop | Action::Custom(_) => Err(anyhow!(
+                                    "operation on '{}' timed out after {}s",
+                                    spec.name,
+                                    deadline.as_secs()
+                                )),
+                                _ => Err(startup_timeout(spec, model, observed, deadline)),
+                            }
+                        });
+                        api.controls.finish(&spec.name);
+                        let _ = command.reply.send(result);
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
             }
         })
         .collect::<Vec<_>>();
-    if !workers.is_empty() {
+    if model
+        .resources
+        .iter()
+        .any(|r| r.lifecycle == ResourceLifecycle::Service)
+    {
         eprintln!("Application ready");
-        future::join_all(workers).await;
+    }
+    if let Some(ready) = ready {
+        if ready.send(api.clone()).is_err() {
+            return Ok(());
+        }
+        future::try_join_all(workers).await?;
+        // A background task-only application remains inspectable until shutdown.
+        api.stop.cancelled().await;
+    } else {
+        future::try_join_all(workers).await?;
+    }
+    Ok(())
+}
+
+async fn callback(
+    command: &tanzanite::ResourceCommand,
+    spec: &ResourceSpec,
+    observed: &Observation,
+    event: Option<ResourceEvent>,
+) -> Result<()> {
+    let mut status = observed.status(spec)?;
+    // The old registration can already be gone during a restart. At shutdown
+    // the watch has stopped, so its last state can still be Running.
+    if event == Some(ResourceEvent::Stopped) {
+        status.state = "Stopped".into();
+        status.pid = None;
+        status.health = None;
+        status.health_message = None;
+        status.message = None;
+    }
+    let ctx = ResourceContext {
+        status,
+        replicas: spec.replicas,
+    };
+    std::panic::AssertUnwindSafe(command.invoke(ctx))
+        .catch_unwind()
+        .await
+        .map_err(|_| anyhow!("callback '{}' panicked on '{}'", command.name, spec.name))?
+        .with_context(|| format!("callback '{}' failed on '{}'", command.name, spec.name))
+}
+
+async fn emit(spec: &ResourceSpec, observed: &Observation, event: ResourceEvent) -> Result<()> {
+    for (_, hook) in spec.hooks.iter().filter(|(kind, _)| *kind == event) {
+        callback(hook, spec, observed, Some(event)).await?;
     }
     Ok(())
 }
@@ -349,17 +504,31 @@ async fn apply_action(
     current: &Path,
     discovery: &Discovery,
 ) -> Result<()> {
+    if let Action::Custom(index) = action {
+        return callback(&spec.commands[index], spec, &api.observed, None).await;
+    }
     if action == Action::Stop {
+        emit(spec, &api.observed, ResourceEvent::Stopping).await?;
         stop_workload(spec, api).await?;
+        api.inputs.close(&spec.name);
         api.observed.reset_health(&spec.name);
-        return Ok(());
+        return emit(spec, &api.observed, ResourceEvent::Stopped).await;
     }
     launch_one(spec, api, current, Some(action), discovery).await
 }
 
 async fn stop_workload(spec: &ResourceSpec, api: &Api) -> Result<()> {
-    api.client.stop_workload(kind(spec), &spec.name).await?;
-    while api.observed.registered(spec) && !terminal(&api.observed.status(spec)?.state) {
+    for instance in api.observed.instances(spec)? {
+        if !terminal(&instance.state) && instance.state != "Pending" {
+            api.client.stop_workload(kind(spec), &instance.name).await?;
+        }
+    }
+    while api
+        .observed
+        .instances(spec)?
+        .iter()
+        .any(|s| s.state != "Pending" && !terminal(&s.state))
+    {
         api.observed.change_or_tick().await;
     }
     Ok(())
@@ -435,6 +604,20 @@ async fn wait_for_dependencies(
     }
     loop {
         let mut satisfied = true;
+        for reference in &spec.wait_for_start {
+            let target = dependency(model, &reference.name);
+            let status = observed.status(target)?;
+            if !status.state.eq_ignore_ascii_case("running") {
+                if command || terminal(&status.state) {
+                    bail!(
+                        "dependency '{}' is not running ({})",
+                        target.name,
+                        status.state
+                    );
+                }
+                satisfied = false;
+            }
+        }
         for reference in &spec.wait_for_ready {
             let target = dependency(model, &reference.name);
             let status = observed.status(target)?;
@@ -458,15 +641,20 @@ async fn wait_for_dependencies(
             {
                 bail!("start '{}' first", reference.resource);
             }
-            let service = service_name(&reference.resource, &reference.endpoint);
-            let Some(addr) = observed.back(&service)? else {
-                satisfied = false;
-                continue;
-            };
-            if !matches!(
-                timeout(Duration::from_secs(1), TcpStream::connect(addr)).await,
-                Ok(Ok(_))
-            ) {
+            let target = dependency(model, &reference.resource);
+            let addresses = observed.backends(target, &reference.endpoint)?;
+            let expected = usize::from(target.replicas);
+            if addresses.len() != expected
+                || !future::join_all(addresses.into_iter().map(|addr| async move {
+                    matches!(
+                        timeout(Duration::from_secs(1), TcpStream::connect(addr)).await,
+                        Ok(Ok(_))
+                    )
+                }))
+                .await
+                .into_iter()
+                .all(|ok| ok)
+            {
                 satisfied = false;
             }
         }
@@ -501,28 +689,60 @@ async fn launch_one(
                     terminal(&observed.status(spec)?.state),
                     "resource is no longer stopped"
                 );
-            } else if spec.is_persistent_container() {
+            } else {
+                emit(spec, observed, ResourceEvent::Stopping).await?;
+            }
+            if action == Some(Action::Restart) && spec.is_persistent_container() {
                 // Deleting a persistent DCP registration only detaches it. Stop
                 // the running container first so Restart actually runs it again.
                 stop_workload(spec, api).await?;
             }
-            client.delete_workload(kind(spec), &spec.name).await?;
+            for instance in spec.instances() {
+                client.delete_workload(kind(spec), &instance).await?;
+            }
             // Drain the old status before waiting for this name to run again.
             while observed.registered(spec) {
                 observed.change_or_tick().await;
+            }
+            if action == Some(Action::Restart) {
+                emit(spec, observed, ResourceEvent::Stopped).await?;
             }
         }
         if action.is_some() && !spec.health_checks.is_empty() {
             observed.reset_health(&spec.name);
         }
-        Ok::<(), anyhow::Error>(())
+        emit(spec, observed, ResourceEvent::Starting).await
     };
+    let instances = spec.instances().enumerate().map(|(i, name)| {
+        let mut env = env_vars.clone();
+        if spec.replicas > 1 {
+            env.push(("TANZANITE_REPLICA_INDEX".into(), i.to_string()));
+            env.push(("TANZANITE_INSTANCE_NAME".into(), name.clone()));
+        }
+        (name, env)
+    });
     match &spec.kind {
         ResourceKindSpec::Container { .. } => {
-            let request =
-                ContainerRequest::prepare(spec, current, &env_vars, discovery.network(&spec.name))?;
+            let requests = instances
+                .map(|(instance, env)| {
+                    Ok::<_, anyhow::Error>((
+                        instance,
+                        ContainerRequest::prepare(
+                            spec,
+                            current,
+                            &env,
+                            discovery.network(&spec.name),
+                        )?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
             remove_previous.await?;
-            request.register(client).await?;
+            future::try_join_all(
+                requests
+                    .into_iter()
+                    .map(|(name, request)| async move { request.register(client, &name).await }),
+            )
+            .await?;
         }
         ResourceKindSpec::Process { program, args, cwd } => {
             let ports = spec
@@ -541,9 +761,18 @@ async fn launch_one(
             let program = resolve_program(program, &cwd)
                 .with_context(|| format!("executable for '{}' is unavailable", spec.name))?;
             remove_previous.await?;
-            client
-                .create_executable(&spec.name, &program, args, &cwd, &env_vars, &ports)
-                .await?;
+            let wrapped;
+            let (program, args) = if spec.interactive {
+                wrapped = api.inputs.wrap(&spec.name, program, args).await?;
+                (wrapped.0, &wrapped.1)
+            } else {
+                (program, args)
+            };
+            let jobs = instances.collect::<Vec<_>>();
+            future::try_join_all(jobs.iter().map(|(name, env)| {
+                client.create_executable(name, &program, args, &cwd, env, &ports)
+            }))
+            .await?;
         }
     }
     if action.is_some() {
@@ -567,13 +796,19 @@ async fn launch_one(
             }
         }
         result?;
+        emit(spec, observed, ResourceEvent::Completed).await?;
         observed.mark_completed(&spec.name);
         return Ok(());
     }
+    let mut started = false;
     loop {
         let status = observed.status(spec)?;
+        if !started && status.state.eq_ignore_ascii_case("running") {
+            emit(spec, observed, ResourceEvent::Started).await?;
+            started = true;
+        }
         if ready(spec, &status) {
-            return Ok(());
+            return emit(spec, observed, ResourceEvent::Ready).await;
         }
         if terminal(&status.state) {
             bail!(

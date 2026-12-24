@@ -1,6 +1,8 @@
 mod bundle;
 mod project;
+mod scaffold;
 mod session;
+mod tools;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,10 +28,62 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Create a project with a runnable Host
+    New {
+        path: PathBuf,
+        #[command(flatten)]
+        options: scaffold::Options,
+    },
+    /// Add a Host to an existing directory or Cargo package
+    Init {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        options: scaffold::Options,
+    },
+    /// Add a Tanzanite integration crate to the Host manifest
+    Add {
+        integration: String,
+        #[arg(long)]
+        sdk_path: Option<PathBuf>,
+    },
+    /// Check local toolchains, DCP and the container runtime
+    Doctor,
+    /// Export a Compose project without starting resources
+    Publish(tools::PublishOptions),
+    /// Export and start the Compose project
+    Deploy {
+        #[command(flatten)]
+        options: tools::PublishOptions,
+        /// Validate Compose configuration without creating workloads
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove a deployed Compose project while keeping data volumes
+    Down {
+        /// Directory containing the generated Compose project
+        #[arg(short, long, default_value = "artifacts/compose")]
+        output: PathBuf,
+    },
+    /// Invoke a named Host command
+    Command {
+        #[command(flatten)]
+        target: ResourceTarget,
+        command: String,
+    },
+    /// Send one line to an interactive process
+    Send {
+        #[command(flatten)]
+        target: ResourceTarget,
+        line: String,
+    },
     /// Build the Host package and run a local DCP session
     Run(RunOptions),
     /// Show resource state, process IDs and allocated endpoints
     Ps {
+        /// Print machine-readable resource details, commands and replica states
+        #[arg(long)]
+        json: bool,
         /// Select a specific run ID
         #[arg(long)]
         run: Option<String>,
@@ -104,10 +158,53 @@ async fn execute(cli: Cli) -> Result<i32> {
     let manifest = cli.manifest_path.as_deref();
     match cli.command {
         Action::Run(options) => run(manifest, options).await,
-        Action::Ps { run } => {
-            current_session(manifest, run.as_deref())
+        Action::Ps { run, json } => {
+            let session = current_session(manifest, run.as_deref()).await?;
+            if json {
+                session.print_json()?;
+            } else {
+                session.print_resources();
+            }
+            Ok(0)
+        }
+        Action::New { path, options } => {
+            scaffold::create(&path, true, options)?;
+            Ok(0)
+        }
+        Action::Init { path, options } => {
+            scaffold::create(&path, false, options)?;
+            Ok(0)
+        }
+        Action::Add {
+            integration,
+            sdk_path,
+        } => {
+            scaffold::add(manifest, &integration, sdk_path.as_deref()).await?;
+            Ok(0)
+        }
+        Action::Doctor => tools::doctor().await,
+        Action::Publish(options) => tools::publish(manifest, options, "publish").await,
+        Action::Deploy { options, dry_run } => {
+            tools::publish(
+                manifest,
+                options,
+                if dry_run { "validate" } else { "deploy" },
+            )
+            .await
+        }
+        Action::Down { output } => tools::down(&output).await,
+        Action::Command { target, command } => {
+            current_session(manifest, target.run.as_deref())
                 .await?
-                .print_resources();
+                .post(&["resources", &target.resource, "commands", &command], None)
+                .await?;
+            Ok(0)
+        }
+        Action::Send { target, line } => {
+            current_session(manifest, target.run.as_deref())
+                .await?
+                .post(&["resources", &target.resource, "input"], Some(line))
+                .await?;
             Ok(0)
         }
         Action::Logs {
@@ -180,6 +277,8 @@ async fn run(manifest: Option<&Path>, options: RunOptions) -> Result<i32> {
     }
     command
         .current_dir(&host.directory)
+        .env_remove("TANZANITE_PUBLISH_DIR")
+        .env_remove("TANZANITE_PUBLISH_MODE")
         .env("TANZANITE_RUN_ID", &id)
         .env("TANZANITE_HOST_DIR", &host.directory)
         // Keep the original variable for projects written against the 0.1 CLI.

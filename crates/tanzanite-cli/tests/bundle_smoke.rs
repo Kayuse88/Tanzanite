@@ -197,6 +197,69 @@ impl Fixture {
         bail!("worker status and logs did not become ready: {last_output}")
     }
 
+    async fn check_worker_controls(&self, cli: &Path, id: &str) -> Result<()> {
+        let details = support::checked(
+            self.command(cli).args(["ps", "--json", "--run", id]),
+            QUERY_TIMEOUT,
+        )
+        .await?;
+        let workers: Vec<serde_json::Value> = serde_json::from_str(&details)?;
+        let worker = workers
+            .iter()
+            .find(|r| r["name"] == "worker")
+            .context("worker missing from JSON")?;
+        ensure!(
+            worker["commands"] == serde_json::json!(["report"]),
+            "missing custom command"
+        );
+        support::checked(
+            self.command(cli)
+                .args(["command", "worker", "report", "--run", id]),
+            QUERY_TIMEOUT,
+        )
+        .await?;
+        let report = self.project.join("report.txt");
+        ensure!(
+            fs::read_to_string(&report)? == "Running",
+            "missing command output"
+        );
+        fs::remove_file(report)?;
+        let unknown = support::run(
+            self.command(cli)
+                .args(["command", "worker", "unknown", "--run", id]),
+            QUERY_TIMEOUT,
+        )
+        .await?;
+        ensure!(!unknown.status.success(), "unregistered command succeeded");
+        #[cfg(unix)]
+        {
+            ensure!(worker["interactive"] == true, "missing interactive flag");
+            let line = "literal $(example) $input";
+            support::checked(
+                self.command(cli)
+                    .args(["send", "worker", line, "--run", id]),
+                QUERY_TIMEOUT,
+            )
+            .await?;
+            timeout(QUERY_TIMEOUT, async {
+                loop {
+                    let output = support::checked(
+                        self.command(cli).args(["logs", "worker", "--run", id]),
+                        QUERY_TIMEOUT,
+                    )
+                    .await?;
+                    if output.contains(&format!("received {line}")) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await
+            .context("worker did not echo literal input")??;
+        }
+        Ok(())
+    }
+
     async fn run_session(&self, cli: &Path) -> Result<PathBuf> {
         let log_file = self.project.join("session.log");
         let log = File::create(&log_file)?;
@@ -211,6 +274,7 @@ impl Fixture {
             .spawn()?;
         let result: Result<()> = async {
             let (descriptor, session) = self.wait_for_worker(cli, &mut child).await?;
+            self.check_worker_controls(cli, &session.run_id).await?;
             request_stop(&session).await?;
             let status = timeout(Duration::from_secs(150), child.wait())
                 .await

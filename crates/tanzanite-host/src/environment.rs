@@ -3,7 +3,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use tanzanite::{AppModel, EndpointTarget, ResourceKindSpec};
+use tanzanite::{AppModel, EndpointTarget, OtlpProtocol, ResourceKindSpec, ResourceSpec};
 use tokio::process::Command;
 
 pub(super) async fn workspace(host: &Path) -> Result<PathBuf> {
@@ -32,6 +32,45 @@ pub(super) async fn workspace(host: &Path) -> Result<PathBuf> {
         }
     }
     Ok(host.to_owned())
+}
+
+pub(super) fn container_otel(resource: &ResourceSpec) -> bool {
+    let ResourceKindSpec::Container { options, .. } = &resource.kind else {
+        return false;
+    };
+    !resource.env.contains_key("OTEL_EXPORTER_OTLP_ENDPOINT")
+        && !resource.env.contains_key("OTEL_EXPORTER_OTLP_PROTOCOL")
+        && match resource.otlp {
+            Some(OtlpProtocol::Disabled) => false,
+            Some(_) => true,
+            None => options.build.is_some() && !resource.is_persistent_container(),
+        }
+}
+
+pub(super) fn protocol(resource: &ResourceSpec) -> &'static str {
+    if resource.otlp == Some(OtlpProtocol::Grpc) {
+        "grpc"
+    } else {
+        "http/protobuf"
+    }
+}
+
+pub(super) fn otlp(model: &mut AppModel, address: std::net::SocketAddr) {
+    for spec in &mut model.resources {
+        if matches!(spec.kind, ResourceKindSpec::Process { .. })
+            && spec.otlp == Some(OtlpProtocol::Grpc)
+            && !["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL"]
+                .iter()
+                .any(|key| spec.env.contains_key(*key) || env::var_os(key).is_some())
+        {
+            spec.env.insert(
+                "OTEL_EXPORTER_OTLP_ENDPOINT".into(),
+                format!("http://{address}").into(),
+            );
+            spec.env
+                .insert("OTEL_EXPORTER_OTLP_PROTOCOL".into(), "grpc".into());
+        }
+    }
 }
 
 pub(super) fn configure_processes(
@@ -66,7 +105,10 @@ pub(super) fn configure_processes(
                 })
         };
         // Preserve a custom collector and its protocol as a pair, including gRPC.
-        let automatic = dashboard.is_some() && !supplied(ENDPOINT) && !supplied(PROTOCOL);
+        let automatic = dashboard.is_some()
+            && resource.otlp != Some(OtlpProtocol::Disabled)
+            && !supplied(ENDPOINT)
+            && !supplied(PROTOCOL);
         let defaults = [
             ("TANZANITE_RUN_ID", Some(run_id)),
             ("TANZANITE_HOST_DIR", Some(host.as_ref())),

@@ -61,7 +61,11 @@ impl Observation {
     pub(crate) fn start(self: &Arc<Self>, client: &DcpClient, model: &AppModel) -> JoinSet<()> {
         let mut tasks = JoinSet::new();
         let mut kinds: std::collections::BTreeSet<_> = model.resources.iter().map(kind).collect();
-        if model.resources.iter().any(|r| !r.endpoints.is_empty()) {
+        if model
+            .resources
+            .iter()
+            .any(|r| !r.endpoints.is_empty() || crate::environment::container_otel(r))
+        {
             kinds.extend([Kind::Service, Kind::Endpoint]);
         }
         for kind in kinds {
@@ -178,18 +182,37 @@ impl Observation {
         }
     }
 
-    pub(crate) fn back(&self, service: &str) -> Result<Option<SocketAddr>> {
+    /// Return the advertised backends in the same order as spec.instances().
+    /// Each port must belong to the right workload, even when a service has
+    /// more than nine replicas or stale objects are disappearing on restart.
+    pub(crate) fn backends(&self, spec: &ResourceSpec, endpoint: &str) -> Result<Vec<SocketAddr>> {
+        let service = service_name(&spec.name, endpoint);
         let objects = self.objects.read().unwrap();
+        let mut addresses = BTreeMap::new();
         if let Some(endpoints) = objects.get(&Kind::Endpoint) {
             for obj in endpoints.values() {
-                if obj.pointer("/spec/serviceName").and_then(Value::as_str) == Some(service) {
-                    if let Some(addr) = endpoint_address(obj)? {
-                        return Ok(Some(addr));
-                    }
+                if obj.pointer("/spec/serviceName").and_then(Value::as_str) != Some(&service) {
+                    continue;
+                }
+                let Some(addr) = endpoint_address(obj)? else {
+                    continue;
+                };
+                let owner = if spec.replicas == 1 {
+                    spec.name.as_str()
+                } else {
+                    obj.pointer("/metadata/ownerReferences/0/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                };
+                if addresses.insert(owner, addr).is_some() {
+                    return Ok(Vec::new());
                 }
             }
         }
-        Ok(None)
+        Ok(spec
+            .instances()
+            .filter_map(|instance| addresses.remove(instance.as_str()))
+            .collect())
     }
 
     pub(crate) fn registered(&self, spec: &ResourceSpec) -> bool {
@@ -197,37 +220,67 @@ impl Observation {
             .read()
             .unwrap()
             .get(&kind(spec))
-            .is_some_and(|items| items.contains_key(&spec.name))
+            .is_some_and(|items| spec.instances().any(|name| items.contains_key(&name)))
+    }
+
+    pub(crate) fn instances(&self, spec: &ResourceSpec) -> Result<Vec<ResourceStatus>> {
+        let kind = kind(spec);
+        let objects = self.objects.read().unwrap();
+        spec.instances()
+            .map(|name| {
+                let obj = objects.get(&kind).and_then(|v| v.get(&name));
+                let mut status = match obj {
+                    Some(obj) => workload_status(kind, obj)?,
+                    None => ResourceStatus {
+                        name,
+                        kind: if kind == Kind::Executable {
+                            "process"
+                        } else {
+                            "container"
+                        }
+                        .into(),
+                        state: "Pending".into(),
+                        pid: None,
+                        endpoints: BTreeMap::new(),
+                        message: None,
+                        health: None,
+                        health_message: None,
+                    },
+                };
+                if spec.lifecycle == ResourceLifecycle::StartupTask {
+                    status.kind = "task".into();
+                } else if obj.is_some_and(|obj| obj["spec"]["stop"] == true)
+                    && terminal(&status.state)
+                {
+                    status.state = "Stopped".into();
+                    status.message = None;
+                }
+                Ok(status)
+            })
+            .collect()
     }
 
     pub(crate) fn status(&self, spec: &ResourceSpec) -> Result<ResourceStatus> {
-        let kind = kind(spec);
-        let objects = self.objects.read().unwrap();
-        let obj = objects.get(&kind).and_then(|v| v.get(&spec.name));
-        let mut status = match obj {
-            Some(obj) => workload_status(kind, obj)?,
-            None => ResourceStatus {
-                name: spec.name.clone(),
-                kind: match kind {
-                    Kind::Executable => "process",
-                    _ => "container",
+        // A failed replica defeats readiness. During partial startup prefer a
+        // pending state over a healthy sibling, regardless of registration order.
+        let mut status = self
+            .instances(spec)?
+            .into_iter()
+            .max_by_key(|s| {
+                if terminal(&s.state) {
+                    2
+                } else if s.state.eq_ignore_ascii_case("running") {
+                    0
+                } else {
+                    1
                 }
-                .into(),
-                state: "Pending".into(),
-                pid: None,
-                endpoints: BTreeMap::new(),
-                message: None,
-                health: None,
-                health_message: None,
-            },
-        };
-        if spec.lifecycle == ResourceLifecycle::StartupTask {
-            status.kind = "task".into();
-        } else if obj.is_some_and(|obj| obj["spec"]["stop"] == true) && terminal(&status.state) {
-            // DCP reports intentional stops as a process or container exit.
-            status.state = "Stopped".into();
-            status.message = None;
+            })
+            .expect("validated replica count");
+        if spec.replicas > 1 {
+            status.name.clone_from(&spec.name);
+            status.pid = None;
         }
+        let objects = self.objects.read().unwrap();
         if !spec.health_checks.is_empty() && status.state.eq_ignore_ascii_case("running") {
             let health = self.health.read().unwrap();
             let report = health.get(&spec.name).and_then(|h| h.report.as_ref());
@@ -328,6 +381,42 @@ mod tests {
         observed.record_health("api", &current, HealthReport::degraded("warming up"));
         assert_eq!(status().health, Some(HealthStatus::Degraded));
         assert_eq!(status().health_message.as_deref(), Some("warming up"));
+    }
+
+    #[test]
+    fn backend_assignments_follow_instance_identity_across_ports() {
+        let host = crate::Host::new();
+        host.add_process("api", "server")
+            .replicas(12)
+            .http_endpoint("PORT")
+            .https_endpoint("TLS_PORT");
+        let spec = &host.model().resources[0];
+        let observed = Observation::default();
+        for (name, base) in [("http", 3000), ("https", 5000)] {
+            let service = service_name("api", name);
+            for (i, owner) in spec.instances().enumerate() {
+                observed
+                    .objects
+                    .write()
+                    .unwrap()
+                    .entry(Kind::Endpoint)
+                    .or_default()
+                    .insert(
+                        format!("{service}-{i}"),
+                        json!({
+                            "metadata":{"ownerReferences":[{"name":owner}]},
+                            "spec":{"serviceName":service,"address":"127.0.0.1","port":base + i}
+                        }),
+                    );
+            }
+            let ports = observed
+                .backends(spec, name)
+                .unwrap()
+                .into_iter()
+                .map(|addr| usize::from(addr.port()))
+                .collect::<Vec<_>>();
+            assert_eq!(ports, (base..base + 12).collect::<Vec<_>>());
+        }
     }
 
     #[test]

@@ -19,6 +19,8 @@ pub struct ServiceReference {
     pub resource: String,
     pub endpoint: Option<String>,
     pub alias: Option<String>,
+    /// A named logical database on the provider.
+    pub database: Option<String>,
 }
 
 impl From<String> for ServiceReference {
@@ -27,6 +29,7 @@ impl From<String> for ServiceReference {
             resource,
             endpoint: None,
             alias: None,
+            database: None,
         }
     }
 }
@@ -55,6 +58,7 @@ impl From<EndpointRef> for ServiceReference {
             resource: endpoint.resource,
             endpoint: Some(endpoint.endpoint),
             alias: None,
+            database: None,
         }
     }
 }
@@ -66,6 +70,18 @@ impl From<&EndpointRef> for ServiceReference {
 }
 
 impl ResourceSpec {
+    /// The symbolic connection string for a logical database on this server.
+    pub fn database_connection(&self, name: &str) -> Option<EnvValue> {
+        let crate::ResourceKindSpec::Container { options, .. } = &self.kind else {
+            return None;
+        };
+        if !options.databases.iter().any(|db| db == name) {
+            return None;
+        }
+        let base = self.connection_string.as_ref()?;
+        Some(crate::expr!(base, name).into())
+    }
+
     pub(super) fn validate_connection_string(&self) -> Result<()> {
         if let Some(value) = &self.connection_string {
             for endpoint in value.endpoints() {
@@ -99,7 +115,11 @@ impl AppModel {
         let mut aliases = BTreeMap::new();
         for reference in &consumer.references {
             let provider = reference.resource.as_str();
-            let alias = reference.alias.as_deref().unwrap_or(provider);
+            let alias = reference
+                .alias
+                .as_deref()
+                .or(reference.database.as_deref())
+                .unwrap_or(provider);
             if reference.alias.is_some() {
                 ensure!(
                     valid_segment(alias),
@@ -108,14 +128,17 @@ impl AppModel {
             }
             // A single alias can select several endpoints of the same service.
             // Keep the first spelling for case-insensitive environment keys.
-            let (source, alias) = *aliases.entry(env_key(alias)).or_insert((provider, alias));
+            let (source, alias) = *aliases
+                .entry(env_key(alias))
+                .or_insert(((provider, reference.database.as_deref()), alias));
             ensure!(
-                source == provider,
-                "reference alias '{alias}' on '{name}' conflicts between '{source}' and '{provider}'"
+                source == (provider, reference.database.as_deref()),
+                "reference alias '{alias}' on '{name}' conflicts between '{}' and '{provider}'",
+                source.0
             );
             if let Some(parameter) = self.parameters.iter().find(|p| p.name == provider) {
                 ensure!(
-                    parameter.kind == ParameterKind::ConnectionString,
+                    parameter.kind == ParameterKind::ConnectionString && reference.database.is_none(),
                     "reference on '{name}' requires a service or external connection string, use env() for parameter '{provider}'"
                 );
                 ensure!(
@@ -137,6 +160,17 @@ impl AppModel {
                 target.lifecycle == ResourceLifecycle::Service,
                 "reference on '{name}' requires a service, got startup task '{provider}'"
             );
+            if let Some(db) = &reference.database {
+                ensure!(
+                    reference.endpoint.is_none(),
+                    "a database cannot also select an endpoint"
+                );
+                let value = target
+                    .database_connection(db)
+                    .with_context(|| format!("unknown database '{db}' on '{provider}'"))?;
+                generated.insert(connection_key(alias), value);
+                continue;
+            }
             if let (None, Some(value)) = (&reference.endpoint, &target.connection_string) {
                 generated.insert(connection_key(alias), value.clone());
                 continue;

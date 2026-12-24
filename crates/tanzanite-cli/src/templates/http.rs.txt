@@ -1,0 +1,13 @@
+use tanzanite_host::Host;
+use tanzanite_rust::RustAppExt;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let host = Host::new();
+    host.add_rust_app("web", "../web/Cargo.toml")
+        .http_endpoint("PORT")
+        .http_health_check("/health")
+        .publish_dockerfile("../web")
+        .publish_health_check("/usr/local/bin/web --health");
+    host.build()?.run().await
+}

@@ -195,7 +195,7 @@
                   />{:else if resource.kind === 'task'}<ListChecks size={15} />{:else}<SquareTerminal
                     size={15}
                   />{/if}
-                {resource.kind}
+                {resource.kind}{#if resource.replicas} ×{Object.keys(resource.replicas).length}{/if}
               </div>
             </td>
             <td class="state">

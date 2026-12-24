@@ -24,6 +24,7 @@ function resource(
 }
 
 export function demoAction(session: Session, name: string, action: ResourceAction): Session {
+  if (typeof action !== 'string') return session;
   const running = action !== 'stop';
   return {
     ...session,
@@ -37,7 +38,10 @@ export function demoAction(session: Session, name: string, action: ResourceActio
         health: running && r.endpoints.http ? 'Healthy' : undefined,
         health_message: undefined,
         actions: running ? ['stop', 'restart'] : ['start'],
-        pid: running && r.kind === 'process' ? 11000 + generation * 100 + index : null
+        pid: running && r.kind === 'process' && !r.replicas ? 11000 + generation * 100 + index : null,
+        replicas: r.replicas && Object.fromEntries(
+          Object.keys(r.replicas).map((name) => [name, running ? 'Running' : 'Stopped'])
+        )
       };
     })
   };
@@ -57,7 +61,11 @@ export function exampleSession(now: number): Session {
         health_message: 'HTTP health check returned 503'
       },
       resource('auth-service', 'node', 3001, 'http', ['postgres', 'redis'], 10915),
-      resource('worker', 'python3', 0, '', ['rabbitmq', 'postgres'], 10918),
+      {
+        ...resource('worker', 'python3', 0, '', ['rabbitmq', 'postgres'], 10918),
+        pid: null,
+        replicas: { 'worker-1': 'Running', 'worker-2': 'Running', 'worker-3': 'Running' }
+      },
       resource('postgres', 'postgres:16', 5432, 'tcp', [], null),
       resource('redis', 'redis:7', 6379, 'tcp', [], null),
       resource('rabbitmq', 'rabbitmq:3-management', 15672, 'http', [], null)
@@ -90,6 +98,7 @@ export function demoTelemetry(now: number, minutes: number): Telemetry {
     const rate = Math.floor(16 + 6 * Math.sin(x / 3) + 5 * Math.cos(x / 1.5) + noise(x) * 12);
     const latency = 35 + 10 * Math.cos(x / 4) + noise(x + 13) * 19;
     const failures = noise(x - 7) > 0.8 ? Math.ceil(noise(x + 7) * 2) : 0;
+    const durations: number[] = [];
     for (let j = 0; j < rate; j++) {
       const time = Math.round(start + ((j + 0.25) / rate) * step);
       const traceId = hex(time * 37, 32);
@@ -97,6 +106,7 @@ export function demoTelemetry(now: number, minutes: number): Telemetry {
       const auth = route.includes('auth');
       const service = auth ? 'auth-service' : 'api-service';
       const duration = Math.round(latency * (0.32 + 0.78 * noise(time - 5)));
+      if (!auth) durations.push(duration * 0.82);
       const error = j < failures;
       const backend = error || noise(time + 17) < 0.5 ? 'postgres' : j % 5 === 0 ? 'rabbitmq' : 'redis';
       const db = backend === 'postgres' ? 'SELECT' : backend === 'redis' ? 'GET' : 'publish';
@@ -178,7 +188,7 @@ export function demoTelemetry(now: number, minutes: number): Telemetry {
           time,
           severity: 'INFO',
           message: 'Processed job ' + hex(time, 8),
-          attributes: {}
+          attributes: { 'service.instance.id': 'worker-' + (1 + ((x + j / 6) % 3 + 3) % 3) }
         });
     }
     for (const [index, service] of [
@@ -209,14 +219,30 @@ export function demoTelemetry(now: number, minutes: number): Telemetry {
         }
       );
     }
-    data.metrics.push({
-      service: 'api-service',
-      name: 'http.server.request.duration.mean',
-      time: start,
-      value: latency * 0.8,
-      unit: 'ms',
-      attributes: {}
-    });
+    if (durations.length) {
+      const bounds = [10, 20, 30, 40, 50];
+      const buckets = [...bounds, null].map((upper, index) => {
+        const lower = bounds[index - 1] ?? null;
+        const count = durations.filter((d) => d > (lower ?? -Infinity) && d <= (upper ?? Infinity)).length;
+        return { lower, upper, count };
+      });
+      const metric = { service: 'api-service', time: start, attributes: {} };
+      data.metrics.push(
+        {
+          ...metric,
+          name: 'http.server.request.duration.count',
+          value: durations.length,
+          unit: '1',
+          distribution: { unit: 'ms', buckets }
+        },
+        {
+          ...metric,
+          name: 'http.server.request.duration.mean',
+          value: durations.reduce((sum, d) => sum + d, 0) / durations.length,
+          unit: 'ms'
+        }
+      );
+    }
   }
   return data;
 }

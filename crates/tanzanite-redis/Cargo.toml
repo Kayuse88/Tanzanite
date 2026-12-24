@@ -1,0 +1,14 @@
+[package]
+name = "tanzanite-redis"
+version.workspace = true
+edition.workspace = true
+description = "Redis resources and connection strings for Tanzanite"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tanzanite.workspace = true
+tokio = { version = "1", features = ["net", "io-util"] }

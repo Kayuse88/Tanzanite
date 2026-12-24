@@ -85,6 +85,7 @@
   let origin = $state('');
   let modal = $state<'' | 'settings' | 'search' | 'stop' | 'actions'>('');
   let detail = $state('');
+  let completedCommand = $state('');
   let query = $state('');
   let pins = $state<string[]>(demo ? ['web-frontend', 'api-service', 'postgres'] : []);
   let compact = $state(false);
@@ -103,6 +104,7 @@
   function close() {
     modal = '';
     detail = '';
+    completedCommand = '';
     mobile = false;
     query = '';
   }
@@ -169,7 +171,11 @@
   }
   async function execute(resource: Resource, action: ResourceAction) {
     const { name } = resource;
-    if (!snapshot || stopping || stopped || pending.has(name) || !resource.actions.includes(action)) return;
+    const valid = typeof action === 'string'
+      ? resource.actions.includes(action)
+      : resource.commands?.includes(action.command);
+    if (!snapshot || stopping || stopped || pending.has(name) || !valid) return;
+    if (detail === name) completedCommand = '';
     pending.set(name, action);
     actionErrors.delete(name);
     try {
@@ -179,9 +185,10 @@
       } else {
         await controlResource(snapshot.id, name, action);
       }
+      if (detail === name && typeof action !== 'string') completedCommand = action.command;
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'Check the Host and try again.';
-      actionErrors.set(name, `Could not ${action} ${name}. ${reason}`);
+      actionErrors.set(name, `Could not ${typeof action === 'string' ? action : action.command} ${name}. ${reason}`);
     } finally {
       // A poll already in flight can still contain the previous PID and actions.
       await loading;
@@ -294,7 +301,7 @@
       {/if}
     </nav>
     <footer>
-      <a href="https://github.com/Kayuse88/Tanzanite#readme" target="_blank" rel="noreferrer"
+      <a href="https://github.com/Kayuse88/tanzanite#readme" target="_blank" rel="noreferrer"
         ><BookOpen size={16} /> Documentation <ArrowUpRight size={14} /></a
       >
       <button onclick={() => (modal = 'settings')}><Settings size={16} />Settings</button>
@@ -467,6 +474,11 @@
     {pin}
     pinned={pins.includes(resource.name)}
   >
+    {#if completedCommand}
+      <p role="status" style="color: var(--green); overflow-wrap: anywhere">
+        Command <code>{completedCommand}</code> completed.
+      </p>
+    {/if}
     {#if actionErrors.has(detail)}{@render actionError(detail, actionErrors.get(detail)!)}{/if}
   </ResourceDetails>
 {:else if modal === 'actions'}

@@ -10,9 +10,13 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
+http = ["dep:reqwest"]
 cargo = ["dep:serde_json", "dep:sha2", "dep:tokio"]
 
 [dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+percent-encoding = "2"
+url = "2"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }

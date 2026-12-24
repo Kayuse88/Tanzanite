@@ -1,0 +1,9 @@
+use tanzanite_host::Host;
+use tanzanite_rust::RustAppExt;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let host = Host::new();
+    host.add_rust_app("app", "../Cargo.toml");
+    host.build()?.run().await
+}

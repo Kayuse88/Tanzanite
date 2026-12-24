@@ -1,0 +1,9 @@
+use tanzanite_host::Host;
+use tanzanite_redis::RedisExt;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let host = Host::new();
+    host.add_redis("cache").data_volume();
+    host.build()?.run().await
+}

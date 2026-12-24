@@ -15,6 +15,7 @@ use crate::parameters::Parameters;
 
 #[derive(Default)]
 pub(crate) struct Discovery {
+    collector: Option<String>,
     members: BTreeSet<String>,
     tunnels: BTreeMap<String, u16>,
 }
@@ -29,11 +30,23 @@ impl Discovery {
         observed: &Observation,
         run_id: Uuid,
         host: &Path,
+        collector: Option<std::net::SocketAddr>,
     ) -> Result<()> {
         let mut servers = BTreeSet::new();
         for consumer in &model.resources {
             if !matches!(consumer.kind, ResourceKindSpec::Container { .. }) {
                 continue;
+            }
+            if let Some(address) =
+                collector.filter(|_| crate::environment::container_otel(consumer))
+            {
+                self.members.insert(consumer.name.clone());
+                if self.collector.is_none() {
+                    let service = format!("otlp-{}", run_id.simple());
+                    client.collector_service(&service, address).await?;
+                    servers.insert(service.clone());
+                    self.collector = Some(service);
+                }
             }
             for ep in consumer.env.values().flat_map(EnvValue::endpoints) {
                 self.members.insert(consumer.name.clone());
@@ -82,28 +95,47 @@ impl Discovery {
     ) -> Result<Vec<(String, String)>> {
         let mut env = Vec::with_capacity(spec.env.len());
         for (key, value) in &spec.env {
-            let mut resolved = String::new();
-            for part in value.parts() {
-                match part {
-                    EnvValue::Literal(text) => resolved.push_str(text),
-                    EnvValue::Parameter(name) => resolved.push_str(parameters.get(name)?),
-                    _ => {
-                        let ep = part.endpoint().context("invalid expression part")?;
-                        let address = self.endpoint(spec, model, observed, ep, part).await?;
-                        resolved.push_str(&address);
+            let resolved = match &spec.kind {
+                ResourceKindSpec::Process { .. } => loop {
+                    if let Some(value) = local_value(value, model, observed, parameters)? {
+                        break value;
                     }
-                }
-            }
+                    observed.change_or_tick().await;
+                },
+                ResourceKindSpec::Container { .. } => expand(value, parameters, |ep, part| {
+                    self.container_endpoint(model, ep, part).map(Some)
+                })?
+                .context("missing container endpoint")?,
+            };
             env.push((key.clone(), resolved));
+        }
+        if let Some(service) = self
+            .collector
+            .as_ref()
+            .filter(|_| crate::environment::container_otel(spec))
+        {
+            let port = self
+                .tunnels
+                .get(service)
+                .context("missing dashboard OTLP tunnel")?;
+            env.push((
+                "OTEL_EXPORTER_OTLP_ENDPOINT".into(),
+                format!("http://{}:{port}", network::HOST_ALIAS),
+            ));
+            env.push((
+                "OTEL_EXPORTER_OTLP_PROTOCOL".into(),
+                crate::environment::protocol(spec).into(),
+            ));
+            if !spec.env.contains_key("OTEL_SERVICE_NAME") {
+                env.push(("OTEL_SERVICE_NAME".into(), spec.name.clone()));
+            }
         }
         Ok(env)
     }
 
-    async fn endpoint(
+    fn container_endpoint(
         &self,
-        spec: &ResourceSpec,
         model: &AppModel,
-        observed: &Observation,
         ep: &EndpointRef,
         part: &EnvValue,
     ) -> Result<String> {
@@ -114,20 +146,14 @@ impl Discovery {
             .find(|e| e.name == ep.endpoint)
             .expect("validated endpoint reference");
         let service = service_name(&ep.resource, &ep.endpoint);
-        let (host, port) = match (&spec.kind, &target.kind) {
-            (ResourceKindSpec::Process { .. }, _) => loop {
-                if let Some(addr) = observed.front(&service)? {
-                    break (addr.ip().to_string(), addr.port());
-                }
-                observed.change_or_tick().await;
-            },
-            (_, ResourceKindSpec::Container { .. }) => {
+        let (host, port) = match &target.kind {
+            ResourceKindSpec::Container { .. } => {
                 let EndpointTarget::Fixed(port) = endpoint.target else {
                     anyhow::bail!("container endpoint '{service}' has no target port");
                 };
                 (network::alias(&target.name), port)
             }
-            (_, ResourceKindSpec::Process { .. }) => {
+            ResourceKindSpec::Process { .. } => {
                 let port = self
                     .tunnels
                     .get(&service)
@@ -137,6 +163,57 @@ impl Discovery {
         };
         Ok(format_endpoint(part, endpoint.scheme(), host, port))
     }
+}
+
+/// In-process fixtures and child processes use exactly the same endpoint
+/// projection. Return None until DCP has published every required address.
+pub(crate) fn local_value(
+    value: &EnvValue,
+    model: &AppModel,
+    observed: &Observation,
+    parameters: &Parameters,
+) -> Result<Option<String>> {
+    expand(value, parameters, |ep, part| {
+        let Some(addr) = observed.front(&service_name(&ep.resource, &ep.endpoint))? else {
+            return Ok(None);
+        };
+        let endpoint = provider(model, ep)
+            .endpoints
+            .iter()
+            .find(|e| e.name == ep.endpoint)
+            .context("missing endpoint declaration")?;
+        Ok(Some(format_endpoint(
+            part,
+            endpoint.scheme(),
+            addr.ip().to_string(),
+            addr.port(),
+        )))
+    })
+}
+
+fn expand(
+    value: &EnvValue,
+    parameters: &Parameters,
+    endpoint: impl Fn(&EndpointRef, &EnvValue) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    let mut result = String::new();
+    for part in value.parts() {
+        match part {
+            EnvValue::Literal(text) => result.push_str(text),
+            EnvValue::Parameter(name) => result.push_str(parameters.get(name)?),
+            EnvValue::UrlParameter(name) => result.push_str(
+                &tanzanite::discovery::encode_component(parameters.get(name)?),
+            ),
+            _ => {
+                let ep = part.endpoint().context("invalid expression part")?;
+                let Some(address) = endpoint(ep, part)? else {
+                    return Ok(None);
+                };
+                result.push_str(&address);
+            }
+        }
+    }
+    Ok(Some(result))
 }
 
 fn provider<'a>(model: &'a AppModel, endpoint: &EndpointRef) -> &'a ResourceSpec {
@@ -264,4 +341,66 @@ mod tests {
         assert_eq!(format(ep.address()), "[::1]:3000");
         assert_eq!(format(ep.url()), "http://[::1]:3000");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned DCP, Docker and redis:7"]
+async fn container_otel_tunnel_reaches_the_collector() -> Result<()> {
+    use crate::dcp::{ContainerRequest, DcpSession};
+    use std::{sync::Arc, time::Duration};
+    use tokio::time::timeout;
+    let host = crate::Host::new();
+    host.add_container("sender","redis:7").otel().entrypoint("bash").args(["-ec",r#"
+test "$OTEL_SERVICE_NAME" = sender
+test "$OTEL_EXPORTER_OTLP_PROTOCOL" = http/protobuf
+port="${OTEL_EXPORTER_OTLP_ENDPOINT##*:}"
+exec 3<>"/dev/tcp/host.tanzanite.internal/$port"
+printf 'POST /v1/logs HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}' >&3
+cat <&3
+"#]);
+    let model = host.build()?.model().clone();
+    let temp = tempfile::tempdir()?;
+    let parameters = Parameters::default();
+    let mut session = DcpSession::start_cancelable(
+        &temp.path().join("dcp"),
+        true,
+        &parameters,
+        std::future::pending(),
+    )
+    .await?;
+    let client = session.client();
+    let observed = Arc::new(Observation::default());
+    let watches = observed.start(&client, &model);
+    let result = timeout(Duration::from_secs(45), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let mut discovery = Discovery::default();
+        discovery
+            .provision(
+                &model,
+                &client,
+                &observed,
+                Uuid::new_v4(),
+                temp.path(),
+                Some(address),
+            )
+            .await?;
+        let spec = &model.resources[0];
+        let env = discovery
+            .environment(spec, &model, &observed, &parameters)
+            .await?;
+        ContainerRequest::prepare(spec, temp.path(), &env, discovery.network("sender"))?
+            .register(&client, "sender")
+            .await?;
+        let (mut stream, _) = listener.accept().await?;
+        use tokio::io::AsyncReadExt;
+        let mut request = [0; 19];
+        stream.read_exact(&mut request).await?;
+        anyhow::ensure!(&request == b"POST /v1/logs HTTP/");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    drop(watches);
+    session.shutdown().await?;
+    result?
 }

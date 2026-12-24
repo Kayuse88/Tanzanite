@@ -20,7 +20,45 @@
   } = $props();
   let id = $derived(session?.id);
   let selected = $derived(service || session?.resources[0]?.name || '');
-  let generation = $derived(session?.resources.find((r) => r.name === selected)?.generation);
+  let resource = $derived(session?.resources.find((r) => r.name === selected));
+  let generation = $derived(resource?.generation);
+  let replica = $state('');
+  let target = $derived(replica && Object.hasOwn(resource?.replicas ?? {}, replica) ? replica : selected);
+  let input = $state('');
+  let sending = $state(false);
+  let inputError = $state('');
+
+  async function sendLine(event: SubmitEvent) {
+    event.preventDefault();
+    if (!id || !resource?.interactive || sending || resource.state !== 'Running') return;
+    if (new TextEncoder().encode(input).length > 511) {
+      inputError = 'Input must fit in 511 UTF-8 bytes.';
+      return;
+    }
+    const name = selected;
+    const line = input;
+    sending = true;
+    inputError = '';
+    try {
+      const response = await api(
+        `/api/sessions/${encodeURIComponent(id)}/resources/${encodeURIComponent(name)}/input`,
+        { method: 'POST', body: line }
+      );
+      if (!response.ok) throw new Error((await response.text()).trim() || 'Could not send input.');
+      if (selected === name && input === line) input = '';
+    } catch (error) {
+      if (selected === name) inputError = error instanceof Error ? error.message : 'Could not send input.';
+    } finally {
+      sending = false;
+    }
+  }
+  $effect(() => {
+    void selected;
+    void generation;
+    replica = '';
+    input = '';
+    inputError = '';
+  });
   let source = $state('stdout');
   let wrap = $state(true);
   let tail = $state(true);
@@ -33,9 +71,15 @@
     id === 'demo'
       ? data.logs
           .filter(
-            (l) => l.service === selected && (source === 'stderr') === /ERROR|WARN|FATAL/.test(l.severity)
+            (l) => l.service === selected &&
+              (target === selected || l.attributes['service.instance.id'] === target) &&
+              (source === 'stderr') === /ERROR|WARN|FATAL/.test(l.severity)
           )
-          .map((l) => formatTime(l.time, true) + '  ' + l.severity.padEnd(6) + ' ' + l.message)
+          .map((l) => {
+            const instance = l.attributes['service.instance.id'];
+            const prefix = instance && target === selected ? '[' + instance + '] ' : '';
+            return prefix + formatTime(l.time, true) + '  ' + l.severity.padEnd(6) + ' ' + l.message;
+          })
           .join('\n')
       : output
   );
@@ -69,7 +113,7 @@
     failure = '';
     if (id && id !== 'demo' && selected) {
       output = '';
-      const params = new URLSearchParams({ name: selected, source, follow: String(!paused) });
+      const params = new URLSearchParams({ name: target, source, follow: String(!paused) });
       read(`/api/sessions/${id}/logs?${params}`, controller.signal);
     }
     return () => controller.abort();
@@ -93,6 +137,13 @@
     >
       {#each session.resources as r}<option value={r.name}>{r.name}</option>{/each}
     </select>
+    {#if resource?.replicas}
+      <select aria-label="Replica" value={target === selected ? '' : target}
+        onchange={(event) => (replica = event.currentTarget.value)}>
+        <option value="">All replicas</option>
+        {#each Object.keys(resource.replicas) as name}<option value={name}>{name}</option>{/each}
+      </select>
+    {/if}
     <select bind:value={source} aria-label="Stream"><option>stdout</option><option>stderr</option></select>
     <label class="search"
       ><Search size={15} /><input
@@ -122,7 +173,7 @@
       class="btn"
       title="Download visible logs"
       aria-label="Download visible logs"
-      onclick={() => download(lines.join('\n'), selected + '-' + source + '.log')}
+      onclick={() => download(lines.join('\n'), target + '-' + source + '.log')}
       ><Download size={15} /></button
     >
   </div>
@@ -131,7 +182,7 @@
       {failure}<button class="btn" onclick={() => attempt++}><RefreshCw size={14} />Reconnect</button>
     </div>
   {/if}
-  <div bind:this={log} class="console" class:wrap role="log" aria-live="off">
+  <div bind:this={log} class="console" class:interactive={resource?.interactive} class:wrap role="log" aria-live="off">
     {#each lines as line, i}
       <div class:error={/\b(ERROR|FATAL)\b/i.test(line)} class:warn={/\bWARN(ING)?\b/i.test(line)}>
         <span>{i + 1}</span><code>{line}</code>
@@ -140,9 +191,25 @@
       <p>{query ? 'No matching lines' : paused ? 'No console output' : 'Waiting for ' + source + '…'}</p>
     {/each}
   </div>
+  {#if resource?.interactive}
+    <form onsubmit={sendLine}>
+      <label class="search">
+        <span aria-hidden="true">›</span>
+        <input aria-label={'Send input to ' + selected} placeholder={'Send a line to ' + selected}
+          bind:value={input} maxlength={511} autocomplete="off" spellcheck={false}
+          disabled={resource.state !== 'Running' || sending} />
+      </label>
+      <button class="btn" type="submit" disabled={resource.state !== 'Running' || sending}>Send</button>
+    </form>
+    {#if inputError}<div role="alert" class="notice">{inputError}</div>{/if}
+  {/if}
 {/if}
 
 <style>
+  form { margin-top: 10px; display: flex; gap: 8px; }
+  form label { flex: 1; }
+  form input { font-family: var(--mono); }
+  .console.interactive { height: calc(100dvh - 284px); }
   .console {
     height: calc(100dvh - 230px);
     min-height: 280px;

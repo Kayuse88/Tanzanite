@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 pub struct ActiveSession {
     pub descriptor: SessionDescriptor,
     pub resources: Vec<ResourceStatus>,
+    snapshot: serde_json::Value,
     client: Client,
 }
 
@@ -72,14 +73,16 @@ pub async fn select(workspace: Option<&Path>, run: Option<&str>) -> Result<Activ
         {
             continue;
         }
-        let resources = checked(response)
+        let snapshot: serde_json::Value = checked(response)
             .await?
             .json()
             .await
             .context("invalid Host resource list")?;
         active.push(ActiveSession {
             descriptor: session,
-            resources,
+            resources: serde_json::from_value(snapshot.clone())
+                .context("invalid resource details")?,
+            snapshot,
             client: client.clone(),
         });
     }
@@ -157,6 +160,24 @@ fn resource_table(resources: &[ResourceStatus]) -> String {
 }
 
 impl ActiveSession {
+    pub fn print_json(&self) -> Result<()> {
+        println!("{}", serde_json::to_string_pretty(&self.snapshot)?);
+        Ok(())
+    }
+
+    pub async fn post(&self, parts: &[&str], body: Option<String>) -> Result<()> {
+        let request = self
+            .client
+            .post(host_url(self.descriptor.address, parts)?)
+            .bearer_auth(&self.descriptor.token);
+        let request = match body {
+            Some(line) => request.body(line),
+            None => request,
+        };
+        checked(request.send().await?).await?;
+        Ok(())
+    }
+
     pub fn print_resources(&self) {
         println!("RUN {}", self.descriptor.run_id);
         println!("{}", resource_table(&self.resources));

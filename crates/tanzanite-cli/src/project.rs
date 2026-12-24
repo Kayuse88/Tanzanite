@@ -72,6 +72,14 @@ fn host<'a>(workspace: &'a Workspace, manifest: &Path, explicit: bool) -> Result
         .context("the workspace contains no identifiable Host; pass its package --manifest-path")
 }
 
+pub async fn host_manifest(explicit: Option<&Path>) -> Result<PathBuf> {
+    let manifest = locate_manifest(explicit)?;
+    let workspace = metadata(&manifest, &std::env::current_dir()?).await?;
+    Ok(host(&workspace, &manifest, explicit.is_some())?
+        .manifest_path
+        .clone())
+}
+
 pub async fn build(explicit: Option<&Path>, requested: Option<&str>) -> Result<BuiltHost> {
     let manifest = locate_manifest(explicit)?;
     let workspace = metadata(&manifest, &std::env::current_dir()?).await?;

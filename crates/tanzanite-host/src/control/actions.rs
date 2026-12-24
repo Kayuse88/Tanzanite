@@ -16,6 +16,8 @@ pub(crate) enum Action {
     Start,
     Stop,
     Restart,
+    #[serde(skip)]
+    Custom(usize),
 }
 
 impl Action {
@@ -24,6 +26,7 @@ impl Action {
             Self::Start => "Starting",
             Self::Stop => "Stopping",
             Self::Restart => "Restarting",
+            Self::Custom(_) => "Executing",
         }
     }
 }
@@ -92,6 +95,9 @@ fn available(status: &ResourceStatus) -> &'static [Action] {
 impl Service {
     fn project(&self, status: &mut ResourceStatus) -> &'static [Action] {
         if let Some(action) = self.busy {
+            if matches!(action, Action::Custom(_)) {
+                return &[];
+            }
             status.state = action.pending().into();
             status.pid = None;
             status.message = None;
@@ -115,12 +121,15 @@ fn unavailable() -> Failure {
 }
 
 impl Controls {
-    pub(super) fn view(&self, spec: &ResourceSpec, observed: &Observation) -> Result<ResourceView> {
+    pub(crate) fn view(&self, spec: &ResourceSpec, observed: &Observation) -> Result<ResourceView> {
         let services = self.0.lock().unwrap();
         let mut view = ResourceView::new(spec, observed)?;
         if let Some(service) = services.get(&spec.name) {
             view.generation = service.generation;
             view.actions = service.project(&mut view.status);
+            if service.busy.is_none() && view.status.state.eq_ignore_ascii_case("running") {
+                view.commands = spec.commands.iter().map(|c| c.name.clone()).collect();
+            }
         }
         Ok(view)
     }
@@ -146,7 +155,15 @@ impl Controls {
         let mut status = observed
             .status(spec)
             .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-        if !service.project(&mut status).contains(&action) {
+        let allowed = match action {
+            Action::Custom(index) => {
+                index < spec.commands.len()
+                    && service.busy.is_none()
+                    && status.state.eq_ignore_ascii_case("running")
+            }
+            action => service.project(&mut status).contains(&action),
+        };
+        if !allowed {
             return Err((
                 StatusCode::CONFLICT,
                 format!(
@@ -165,6 +182,22 @@ impl Controls {
 }
 
 impl Api {
+    pub(crate) async fn invoke(&self, name: &str, command: &str) -> Result<StatusCode, Failure> {
+        let index = self
+            .model
+            .resources
+            .iter()
+            .find(|r| r.name == name)
+            .and_then(|r| r.commands.iter().position(|cmd| cmd.name == command))
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("unknown command '{command}' on '{name}'"),
+                )
+            })?;
+        self.act(name, Action::Custom(index)).await
+    }
+
     pub(crate) async fn act(&self, name: &str, action: Action) -> Result<StatusCode, Failure> {
         let Some(spec) = self.model.resources.iter().find(|r| r.name == name) else {
             return Err((StatusCode::NOT_FOUND, format!("unknown resource '{name}'")));
@@ -174,16 +207,20 @@ impl Api {
         }
 
         let result = self.controls.submit(spec, &self.observed, action)?;
+        let label = match action {
+            Action::Custom(i) => spec.commands[i].name.clone(),
+            other => format!("{other:?}"),
+        };
         match result.await.map_err(|_| unavailable())? {
             Ok(()) => Ok(StatusCode::NO_CONTENT),
             Err(error) => {
                 // Full DCP responses may contain environment values or arguments.
                 let message = self.parameters.redactor.redact(&error.to_string());
                 let error = self.parameters.sanitize_error(error);
-                eprintln!("{action:?} '{name}' failed: {error:#}");
+                eprintln!("{label} '{name}' failed: {error:#}");
                 Err((
                     StatusCode::BAD_GATEWAY,
-                    format!("{action:?} '{name}' failed: {message}"),
+                    format!("{label} '{name}' failed: {message}"),
                 ))
             }
         }

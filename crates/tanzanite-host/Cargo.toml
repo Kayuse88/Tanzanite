@@ -10,12 +10,15 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+time = "0.3"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+tonic = { version = "0.14", features = ["gzip"] }
 anyhow = "1"
-axum = "0.8"
+axum = { version = "0.8", features = ["http2"] }
 flate2 = "1"
 futures-util = "0.3"
 getrandom = "0.4"
-opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "with-serde", "logs", "metrics", "trace"] }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "with-serde", "logs", "metrics", "trace"] }
 prost = "0.14"
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
@@ -31,4 +34,10 @@ uuid = { version = "1", features = ["v4"] }
 zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+tanzanite-redis = { path = "../tanzanite-redis" }
+tanzanite-postgres = { path = "../tanzanite-postgres" }
+tanzanite-mysql = { path = "../tanzanite-mysql" }
 tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

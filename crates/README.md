@@ -9,7 +9,7 @@ cargo install tanzanite-cli --locked
 tanzanite --version
 ```
 
-The Host needs Microsoft Developer Control Plane (DCP) **0.27.3**. To use an installed copy, set `TANZANITE_DCP_PATH` or put `dcp` on your `PATH`. On supported platforms, the Host can download the pinned package from NuGet, verify it and cache it for offline use. Set `TANZANITE_DCP_AUTO_INSTALL=0` to prevent downloads. The [platform packages](https://github.com/Kayuse88/Tanzanite#build-a-release-package) include DCP and its helpers.
+The Host needs Microsoft Developer Control Plane (DCP) **0.27.3**. To use an installed copy, set `TANZANITE_DCP_PATH` or put `dcp` on your `PATH`. On supported platforms, the Host can download the pinned package from NuGet, verify it and cache it for offline use. Set `TANZANITE_DCP_AUTO_INSTALL=0` to prevent downloads. The [platform packages](https://github.com/Kayuse88/tanzanite#build-a-release-package) include DCP and its helpers.
 
 ## Run your first Host
 
@@ -18,7 +18,7 @@ With stable Rust installed, create a new project.
 ```sh
 cargo new host
 cd host
-cargo add tanzanite-host@0.3 anyhow
+cargo add tanzanite-host@0.4 anyhow
 cargo add tokio@1 --features macros,rt-multi-thread
 ```
 
@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-Run `tanzanite run` in the project directory. For a long-running service, try [Hello HTTP](https://github.com/Kayuse88/Tanzanite/tree/main/examples/hello-http) and use `tanzanite ps` and `tanzanite logs web` from another terminal.
+Run `tanzanite run` in the project directory. For a long-running service, try [Hello HTTP](https://github.com/Kayuse88/tanzanite/tree/main/examples/hello-http) and use `tanzanite ps` and `tanzanite logs web` from another terminal.
 
 `host.run().await` is shorthand for `host.build()?.run().await`. To inspect the configuration first, use `let app = host.build()?;` and read `app.model()`. Building consumes the Host and returns a validated `Application`. The application prepares executables and starts DCP when you call `app.run().await`.
 
@@ -55,7 +55,7 @@ host.add_container("cache", "redis:7")
     .endpoint("redis", 6379);
 ```
 
-The default `Session` lifetime removes the container when the Host exits and keeps the named volume. Add `.lifetime(tanzanite_host::ContainerLifetime::Persistent)` to leave the container running for reuse. Use `.bind_mount()` or `.bind_mount_read_only()` to mount an existing file or directory from the Host. See [container storage and lifetime](https://github.com/Kayuse88/Tanzanite#container-storage-and-lifetime).
+The default `Session` lifetime removes the container when the Host exits and keeps the named volume. Add `.lifetime(tanzanite_host::ContainerLifetime::Persistent)` to leave the container running for reuse. Use `.bind_mount()` or `.bind_mount_read_only()` to mount an existing file or directory from the Host. See [container storage and lifetime](https://github.com/Kayuse88/tanzanite#container-storage-and-lifetime).
 
 ## Discover a service
 
@@ -72,7 +72,7 @@ host.add_process("web", "./web")
 
 `http_endpoint("PORT")` passes a DCP-assigned listening port to the local API in `PORT`. For fixed ports, use `http_endpoint(8080)` or `https_endpoint(8443)` on a process or container. HTTPS requires the service to configure TLS. Use `api.get_endpoint("http")` to reference just the HTTP endpoint.
 
-The Host sets `services__api__http__0` on `web`. Rust clients can use `tanzanite::discovery::service_url("api", "http")?` to read the URL. See [service discovery and references](https://github.com/Kayuse88/Tanzanite#service-discovery-and-references) for connection strings, aliases and container networking.
+The Host sets `services__api__http__0` on `web`. Rust clients can use `tanzanite::discovery::service_url("api", "http")?` to read the URL. See [service discovery and references](https://github.com/Kayuse88/tanzanite#service-discovery-and-references) for connection strings, aliases and container networking.
 
 ## Parameters and secrets
 
@@ -93,7 +93,7 @@ db.connection_string(expr!(
 host.add_process("worker", "./worker").reference(db);
 ```
 
-Supply `DB_PASSWORD` to the Host. It resolves inputs at startup and builds `ConnectionStrings__db` for the worker's network. Expressions join values literally. Use `host.add_connection_string("orders")` for an existing database or `host.add_secret("key").generate()` for a per-run secret. See [parameters, secrets and reference expressions](https://github.com/Kayuse88/Tanzanite#parameters-secrets-and-reference-expressions) for lookup rules and masking limits.
+Supply `DB_PASSWORD` to the Host. It resolves inputs at startup and builds `ConnectionStrings__db` for the worker's network. Expressions join values literally. Use `host.add_connection_string("orders")` for an existing database or `host.add_secret("key").generate()` for a per-run secret. See [parameters, secrets and reference expressions](https://github.com/Kayuse88/tanzanite#parameters-secrets-and-reference-expressions) for lookup rules and masking limits.
 
 ## Wait for services and tasks
 
@@ -116,11 +116,11 @@ host.add_process("api", "./api")
     .wait_completion(migration);
 ```
 
-Use the Resources page or `tanzanite ps` to see health separately from process state. See [health checks and startup dependencies](https://github.com/Kayuse88/Tanzanite#health-checks-and-startup-dependencies) for custom checks, timeouts and task ordering.
+Use the Resources page or `tanzanite ps` to see health separately from process state. See [health checks and startup dependencies](https://github.com/Kayuse88/tanzanite#health-checks-and-startup-dependencies) for custom checks, timeouts and task ordering.
 
 ## Choose an integration
 
-Add the crates you need alongside `tanzanite-host`. Keep the Host and its integrations on the same release line, for example `cargo add tanzanite-rust@0.3`.
+Add the crates you need alongside `tanzanite-host`. Keep the Host and its integrations on the same release line, for example `cargo add tanzanite-rust@0.4`.
 
 | Crate | What it runs |
 | --- | --- |
@@ -129,14 +129,24 @@ Add the crates you need alongside `tanzanite-host`. Keep the Host and its integr
 | `tanzanite-python` | Python files and modules |
 | `tanzanite-bun`, `tanzanite-pnpm`, `tanzanite-yarn` | Package scripts and workspace commands |
 | `tanzanite-turbo` | Turborepo builds and development servers |
+| `tanzanite-redis` | `RedisExt::add_redis` with authentication and readiness |
+| `tanzanite-postgres` | `PostgresExt::add_postgres` with logical databases |
+| `tanzanite-mysql` | `MySqlExt::add_mysql` with logical databases |
+| `tanzanite-testing` | `TestApp` for in-process Host integration tests |
 
-For more examples, see the [project guide](https://github.com/Kayuse88/Tanzanite#readme).
+For more examples, see the [project guide](https://github.com/Kayuse88/tanzanite#readme).
 
 ## Build an integration
 
 Depend on `tanzanite` for the application model and implement an extension trait on `tanzanite::ResourceBuilder`. A `tanzanite_host::Host` gives you access to those methods and runs the application through DCP. Enable the optional `cargo` feature on `tanzanite` if your integration builds Cargo projects.
 
 Use `&self` on registration methods so callers can hold several resource handles at once. Return the handle from `add_process` or `add_process_with` after configuring it. During configuration, `ResourceBuilder::model()` returns an owned snapshot. After `Host::build()`, `Application::model()` borrows the validated model.
+
+## Upgrade from 0.3
+
+Update the Host, CLI and integration crates together to 0.4. Start a project with `tanzanite new storefront`, or use `tanzanite init` in an existing Cargo package. [The integration guide](https://github.com/Kayuse88/tanzanite/blob/main/docs/services.md) covers `add_dockerfile`, replicas, lifecycle events, service discovery and session certificates. Use [Docker Compose publication](https://github.com/Kayuse88/tanzanite/blob/main/docs/compose.md) for container deployment.
+
+If you construct model structs directly, account for the new lifecycle, deployment and integration fields. Exhaustive matches must cover `EnvValue::UrlParameter` and `MountSource::ProjectVolume`. Existing builder calls continue to work. HTTP probes now use TLS when the endpoint scheme is `https`.
 
 ## Upgrade from 0.2
 

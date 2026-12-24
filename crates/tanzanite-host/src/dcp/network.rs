@@ -19,6 +19,26 @@ pub(crate) fn alias(resource: &str) -> String {
 }
 
 impl DcpClient {
+    /// Forward only the dedicated ingest socket. No browser or control
+    /// endpoint (including telemetry history) is reachable through this route.
+    pub(crate) async fn collector_service(
+        &self,
+        name: &str,
+        address: std::net::SocketAddr,
+    ) -> Result<()> {
+        self.create_service(name).await?;
+        self.create(
+            Kind::Endpoint,
+            name,
+            &[],
+            json!({
+                "serviceName":name,"address":address.ip().to_string(),
+                "port":address.port(),"protocol":"TCP"
+            }),
+        )
+        .await
+    }
+
     pub(crate) async fn create_network(
         &self,
         run_id: Uuid,

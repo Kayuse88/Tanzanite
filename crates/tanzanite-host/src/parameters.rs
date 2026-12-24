@@ -3,10 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use tanzanite::ParameterSpec;
+use tanzanite::{AppModel, ParameterSpec, ResourceKindSpec};
 use tokio::process::Command;
 
 use crate::redaction::Redactor;
@@ -19,13 +21,61 @@ pub(crate) struct Parameters {
 }
 
 impl Parameters {
-    pub(crate) fn resolve(specs: &[ParameterSpec]) -> Result<Self> {
-        Self::resolve_with(specs, |key| env::var_os(key))
+    pub(crate) fn for_model(model: &AppModel) -> Result<Self> {
+        Self::resolve_model(model, false)
     }
 
+    /// Compose validation must never create, read or rotate stored credentials.
+    pub(crate) fn preview(model: &AppModel) -> Result<Self> {
+        Self::resolve_inputs(&model.parameters, |key| env::var_os(key), generate)
+    }
+
+    pub(crate) fn resolve_model(model: &AppModel, deployment: bool) -> Result<Self> {
+        let stored = model
+            .resources
+            .iter()
+            .filter_map(|r| {
+                let ResourceKindSpec::Container { options, .. } = &r.kind else {
+                    return None;
+                };
+                if !deployment
+                    && !r.is_persistent_container()
+                    && !options.mounts.iter().any(|m| !m.read_only)
+                {
+                    return None;
+                }
+                options.data_password.as_deref()
+            })
+            .collect::<BTreeSet<_>>();
+        Self::resolve_inputs(
+            &model.parameters,
+            |key| env::var_os(key),
+            |name| {
+                if stored.contains(name) {
+                    let host = tanzanite::host_path(".")?.canonicalize()?;
+                    let path = data_dir()?
+                        .join("credentials")
+                        .join(crate::dcp::host_id(&host));
+                    stored_secret(&path, name)
+                } else {
+                    generate(name)
+                }
+            },
+        )
+    }
+
+    #[cfg(test)]
     fn resolve_with(
         specs: &[ParameterSpec],
         read: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self> {
+        Self::resolve_inputs(specs, read, generate)
+    }
+
+    fn resolve_inputs(
+        specs: &[ParameterSpec],
+        read: impl Fn(&str) -> Option<OsString>,
+        generate: impl Fn(&str) -> Result<String>,
     ) -> Result<Self> {
         let mut values = BTreeMap::new();
         let mut source_keys = BTreeSet::new();
@@ -39,12 +89,7 @@ impl Parameters {
                     .map_err(|_| anyhow!("invalid UTF-8 in '{key}' for parameter '{name}'"))?,
                 None => match &spec.default {
                     Some(value) => value.clone(),
-                    None if spec.generate => {
-                        let mut bytes = [0; 32];
-                        getrandom::fill(&mut bytes)
-                            .map_err(|_| anyhow!("could not generate secret '{name}'"))?;
-                        URL_SAFE_NO_PAD.encode(bytes)
-                    }
+                    None if spec.generate => generate(name)?,
                     None if spec.optional => String::new(),
                     None => bail!(
                         "missing required parameter '{name}', set {}",
@@ -55,6 +100,7 @@ impl Parameters {
             if spec.is_secret() {
                 ensure!(spec.optional || !value.is_empty(), "empty secret '{name}'");
                 if !value.is_empty() {
+                    secrets.push(tanzanite::discovery::encode_component(&value));
                     secrets.push(value.clone());
                 }
             }
@@ -94,8 +140,82 @@ impl Parameters {
     }
 }
 
+fn generate(name: &str) -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow!("could not generate secret '{name}'"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+pub(crate) fn data_dir() -> Result<PathBuf> {
+    let dir = env::var_os("TANZANITE_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[cfg(windows)]
+            let base = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+            #[cfg(unix)]
+            let base = env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")));
+            base.map(|p| p.join("tanzanite"))
+        })
+        .ok_or_else(|| anyhow!("cannot locate data directory, set TANZANITE_DATA_DIR"))?;
+    ensure!(dir.is_absolute(), "TANZANITE_DATA_DIR must be absolute");
+    Ok(dir)
+}
+
+// Publish only complete files. Two Hosts starting concurrently must agree on one
+// password. Never replace an unreadable or damaged file with a fresh password.
+fn stored_secret(dir: &Path, name: &str) -> Result<String> {
+    tanzanite::cache::private_dir(dir)?;
+    let path = dir.join(format!("{name}.key"));
+    if !path.try_exists()? {
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(generate(name)?.as_bytes())?;
+        temp.as_file().sync_all()?;
+        match temp.persist_noclobber(&path) {
+            Ok(_) => (),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.error.into()),
+        }
+    }
+    let meta = std::fs::symlink_metadata(&path)?;
+    ensure!(
+        meta.is_file() && !tanzanite::cache::is_link(&meta) && meta.len() == 43,
+        "invalid credential file for '{name}'"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "credential file for '{name}' must be private"
+        );
+    }
+    let value = std::fs::read_to_string(path)?;
+    ensure!(
+        URL_SAFE_NO_PAD.decode(&value).is_ok_and(|b| b.len() == 32),
+        "invalid credential for '{name}'"
+    );
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn persistent_password_is_stable_and_never_replaces_damaged_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolve = || super::stored_secret(dir.path(), "db-password");
+        let first = resolve().unwrap();
+        assert_eq!(first, resolve().unwrap());
+        std::fs::write(dir.path().join("db-password.key"), "bad").unwrap();
+        assert!(resolve().is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("db-password.key")).unwrap(),
+            "bad"
+        );
+    }
+
     use super::*;
     use crate::Host;
 

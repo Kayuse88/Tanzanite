@@ -270,3 +270,105 @@ async fn masks_value_fields_before_projection_and_preserves_trace_links() {
     assert_eq!(data["metrics"][0]["unit"], "***");
     assert_eq!(data["metrics"][0]["value"], 9.0);
 }
+
+/// A real HTTP/2 connection catches accidental HTTP/1-only axum builds.
+#[tokio::test]
+#[ignore = "requires a local listener"]
+async fn all_grpc_services_feed_the_same_redacted_history() -> anyhow::Result<()> {
+    use opentelemetry_proto::tonic::collector::{
+        logs::v1::logs_service_client::LogsServiceClient,
+        metrics::v1::metrics_service_client::MetricsServiceClient,
+        trace::v1::trace_service_client::TraceServiceClient,
+    };
+    let collector = Collector::new(Redactor::new(["synthetic-password".to_owned()]));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("http://{}", listener.local_addr()?);
+    let ingestion = collector.ingestion();
+    let server = tokio::spawn(async move { axum::serve(listener, ingestion).await });
+    let channel = tonic::transport::Endpoint::from_shared(address.clone())?
+        .connect()
+        .await?;
+    LogsServiceClient::new(channel.clone())
+        .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+        .export(serde_json::from_value::<ExportLogsServiceRequest>(logs(
+            json!([{"body":{"stringValue":"masked synthetic-password"}}]),
+        ))?)
+        .await?;
+    TraceServiceClient::new(channel.clone()).export(serde_json::from_value::<ExportTraceServiceRequest>(
+        json!({"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"GET /","traceId":TRACE,"spanId":SPAN,"startTimeUnixNano":"1000000","endTimeUnixNano":"2000000"}]}]}]})
+    )?).await?;
+    MetricsServiceClient::new(channel).export(serde_json::from_value::<ExportMetricsServiceRequest>(
+        json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"total","gauge":{"dataPoints":[{"asInt":"42"}]}}]}]}]})
+    )?).await?;
+    let snapshot = read(&collector.dashboard(), "").await;
+    assert_eq!(snapshot["logs"][0]["service"], "checkout");
+    assert!(!snapshot.to_string().contains("synthetic-password"));
+    assert_eq!(snapshot["spans"][0]["traceId"], TRACE);
+    assert_eq!(snapshot["metrics"][0]["value"], 42.0);
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .get(format!("{address}/api/telemetry"))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn histogram_buckets_round_trip_and_inconsistent_totals_fail_atomically() {
+    let app = router(Redactor::default());
+    let body = |total| {
+        json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":[
+        {"name":"requests","unit":"ms","histogram":{"dataPoints":[{
+            "count":total,"explicitBounds":[5.0,15.0],"bucketCounts":["1","2","3"]
+        }]}},
+        {"name":"rate","exponentialHistogram":{"dataPoints":[{
+            "count":"6","zeroCount":"3","scale":0,
+            "negative":{"offset":0,"bucketCounts":["1"]},"positive":{"offset":1,"bucketCounts":["2"]}
+        }]}}
+    ]}]}]}).to_string().into_bytes()
+    };
+    let response = post_batch(&app, "metrics", JSON, "identity", body("8")).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(read(&app, "").await["metrics"], json!([]));
+    let response = post_batch(&app, "metrics", JSON, "identity", body("6")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let data = read(&app, "").await;
+    let buckets = &data["metrics"][0]["distribution"]["buckets"];
+    assert_eq!(buckets[1], json!({"lower":5.0,"upper":15.0,"count":2}));
+    assert!(buckets[0]["lower"].is_null());
+    assert!(buckets[2]["upper"].is_null());
+    let buckets = &data["metrics"][1]["distribution"]["buckets"];
+    assert_eq!(buckets[0]["lower"], -2.0);
+    assert_eq!(buckets[1]["count"], 3);
+    assert_eq!(buckets[2]["upper"], 4.0);
+}
+
+#[tokio::test]
+async fn histogram_limits_span_metrics_and_evict_in_arrival_order() {
+    let app = router(Redactor::default());
+    let histogram = json!({"name":"latency","histogram":{"dataPoints":[{
+        "count":"0","explicitBounds":(0..511).collect::<Vec<_>>(),
+        "bucketCounts":vec!["0";512]
+    }]}});
+    let body = json!({"resourceMetrics":[{"scopeMetrics":[{
+        "metrics":vec![histogram; BUCKET_CAPACITY / 512 + 1]
+    }]}]})
+    .to_string()
+    .into_bytes();
+    let result = post_batch(&app, "metrics", JSON, "identity", body).await;
+    assert_eq!(result.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(read(&app, "").await["metrics"], json!([]));
+
+    let mut history = History::default();
+    for i in 0..=(BUCKET_CAPACITY / 512) {
+        history.push(Record {
+            time: i as f64,
+            value: json!({"distribution":{"buckets":vec![0;512]}}),
+        });
+    }
+    assert_eq!(history.buckets, BUCKET_CAPACITY);
+    assert_eq!(history.rows.front().unwrap().time, 1.0);
+}

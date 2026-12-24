@@ -49,6 +49,24 @@
           height={128}
         />
         <div class="axis"><span>{formatTime(start)}</span><span>{formatTime(end)}</span></div>
+        {#if latest.distribution}
+          {@const dist = latest.distribution}
+          {@const max = Math.max(1, ...dist.buckets.map((b) => b.count))}
+          <details open>
+            <summary>Latest distribution {dist.unit ? '(' + dist.unit + ')' : ''}</summary>
+            <div class="histogram" role="table" aria-label={latest.name + ' distribution'}>
+              {#each dist.buckets as b}
+                <div role="row">
+                  <span role="cell">
+                    {b.lower === null ? '−∞' : formatNumber(b.lower)} – {b.upper === null ? '∞' : formatNumber(b.upper)}
+                  </span>
+                  <span role="cell"><i style:width={100 * b.count / max + '%'}></i></span>
+                  <span role="cell">{b.count.toLocaleString()}</span>
+                </div>
+              {/each}
+            </div>
+          </details>
+        {/if}
         {#if Object.keys(latest.attributes).length}
           <details>
             <summary>Attributes</summary>
@@ -67,6 +85,21 @@
 {/if}
 
 <style>
+  .histogram {
+    max-height: 215px;
+    overflow: auto;
+    margin-top: 8px;
+    font: 11px/1.75 var(--mono);
+    color: var(--muted);
+  }
+  .histogram div {
+    display: grid;
+    grid-template-columns: minmax(92px, 34%) 1fr minmax(42px, auto);
+    align-items: center;
+    gap: 10px;
+  }
+  .histogram span:last-child { text-align: right; color: var(--text); }
+  .histogram i { display: block; background: var(--accent); height: 9px; border-radius: 2px; }
   .charts {
     display: grid;
     gap: 15px;

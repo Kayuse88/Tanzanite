@@ -139,6 +139,18 @@ impl ResourceBuilder {
             name,
             kind,
             lifecycle: ResourceLifecycle::Service,
+            explicit_start: false,
+            interactive: false,
+            replicas: 1,
+            wait_for_start: Vec::new(),
+            hooks: Vec::new(),
+            commands: Vec::new(),
+            health_policy: crate::HealthPolicy::default(),
+            dev_certificate: false,
+            otlp: None,
+            publish_image: None,
+            publish_dockerfile: None,
+            publish_health_check: None,
             endpoints: Vec::new(),
             env: BTreeMap::new(),
             references: Vec::new(),
@@ -182,7 +194,8 @@ impl ResourceBuilder {
 }
 
 pub enum Process {}
-pub enum Container {}
+/// Marker for an image-based workload, optionally specialized by an integration.
+pub struct Container<T = ()>(PhantomData<T>);
 
 /// A copyable handle to a resource registered with a [`ResourceBuilder`].
 ///
@@ -229,6 +242,25 @@ impl<K> From<&Resource<'_, K>> for ServiceReference {
 }
 
 impl Resource<'_, Process> {
+    /// Accept individual lines on stdin from the authenticated console.
+    /// Available for a single long-running process on Unix.
+    pub fn interactive(self) -> Self {
+        self.update(|spec| spec.interactive = true)
+    }
+
+    /// Use a pre-built image for this process when publishing to Docker Compose.
+    pub fn publish_image(self, image: impl Into<String>) -> Self {
+        let image = image.into();
+        self.update(|r| r.publish_image = Some(image))
+    }
+
+    /// Build the Dockerfile in this context when publishing a host process.
+    /// The image supplies the executable and must listen on the injected port.
+    pub fn publish_dockerfile(self, context: impl Into<PathBuf>) -> Self {
+        let context = context.into();
+        self.update(|r| r.publish_dockerfile = Some(context))
+    }
+
     /// Run once and stop startup on a nonzero exit. Tasks without incoming or
     /// outgoing waits or service references run in order before services start.
     /// Other tasks can run after services become ready, for example to migrate a DB.
@@ -252,8 +284,19 @@ impl Resource<'_, Process> {
     }
 }
 
-impl Resource<'_, Container> {
-    fn configure(self, apply: impl FnOnce(&mut ContainerOptions)) -> Self {
+impl<'a> Resource<'a, Container> {
+    /// Attach an integration's marker without changing the underlying declaration.
+    pub fn specialize<T>(self) -> Resource<'a, Container<T>> {
+        Resource {
+            builder: self.builder,
+            id: self.id,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Resource<'_, Container<T>> {
+    pub(crate) fn configure(self, apply: impl FnOnce(&mut ContainerOptions)) -> Self {
         self.update(|spec| {
             if let ResourceKindSpec::Container { options, .. } = &mut spec.kind {
                 apply(options);
@@ -327,9 +370,34 @@ impl Resource<'_, Container> {
 impl<K> Resource<'_, K> {
     // Convert arguments before acquiring the lock. A reference to another
     // resource can read the very same draft while resolving its name.
-    fn update(self, apply: impl FnOnce(&mut ResourceSpec)) -> Self {
+    pub(crate) fn update(self, apply: impl FnOnce(&mut ResourceSpec)) -> Self {
         apply(&mut self.builder.draft().model.resources[self.id.0]);
         self
+    }
+
+    pub(crate) fn inspect<R>(&self, read: impl FnOnce(&ResourceSpec) -> R) -> R {
+        read(&self.builder.draft().model.resources[self.id.0])
+    }
+
+    /// Supply a per-run TLS certificate, key and CA for this HTTPS server.
+    pub fn dev_certificate(self) -> Self {
+        self.update(|r| r.dev_certificate = true)
+    }
+
+    /// Route OTLP over HTTP to the local dashboard, including from containers.
+    pub fn otel(self) -> Self {
+        self.otel_protocol(crate::OtlpProtocol::Http)
+    }
+
+    /// Select an OTLP transport or disable automatic telemetry configuration.
+    pub fn otel_protocol(self, protocol: crate::OtlpProtocol) -> Self {
+        self.update(|r| r.otlp = Some(protocol))
+    }
+
+    /// Override the Docker Compose health check with an in-container shell command.
+    pub fn publish_health_check(self, command: impl Into<String>) -> Self {
+        let command = command.into();
+        self.update(|r| r.publish_health_check = Some(command))
     }
 
     /// Append one literal argument. See [`Self::args`] to append several.
@@ -587,7 +655,7 @@ pub fn service_name(resource: &str, endpoint: &str) -> String {
     format!("{resource}-{endpoint}")
 }
 
-fn valid_name(value: &str) -> bool {
+pub(crate) fn valid_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 63
         && !value.starts_with('-')
@@ -616,6 +684,14 @@ fn validate(model: &AppModel) -> Result<()> {
     model.validate_parameters()?;
     let mut resources = BTreeMap::new();
     let mut services = BTreeSet::new();
+    // Reserve logical group names too. An instance must never shadow a
+    // different group in e.g. the console or the CLI.
+    let mut instances = model
+        .resources
+        .iter()
+        .filter(|r| r.replicas > 1)
+        .map(|r| r.name.clone())
+        .collect::<BTreeSet<_>>();
     for resource in &model.resources {
         let name = resource.name.as_str();
         ensure!(
@@ -626,6 +702,39 @@ fn validate(model: &AppModel) -> Result<()> {
             resources.insert(name, resource).is_none(),
             "duplicate resource '{name}'"
         );
+        resource.validate_lifecycle()?;
+        for instance in resource.instances() {
+            ensure!(valid_name(&instance), "invalid replica name '{instance}'");
+            ensure!(
+                instances.insert(instance.clone()),
+                "duplicate workload name '{instance}'"
+            );
+        }
+        if resource.dev_certificate {
+            ensure!(
+                resource
+                    .endpoints
+                    .iter()
+                    .any(|ep| ep.scheme().eq_ignore_ascii_case("https")),
+                "dev_certificate() on '{name}' requires an HTTPS endpoint"
+            );
+            ensure!(
+                !resource.is_persistent_container(),
+                "session certificate cannot outlive the Host on '{name}'"
+            );
+        }
+        if let Some(cmd) = &resource.publish_health_check {
+            ensure!(
+                !cmd.trim().is_empty() && !cmd.contains('\0'),
+                "invalid publish health check for '{name}'"
+            );
+        }
+        if let Some(image) = &resource.publish_image {
+            ensure!(
+                !image.trim().is_empty() && !image.contains('\0'),
+                "invalid publish image for '{name}'"
+            );
+        }
         if resource.lifecycle == ResourceLifecycle::StartupTask {
             ensure!(
                 resource.endpoints.is_empty() && resource.health_checks.is_empty()
@@ -648,6 +757,14 @@ fn validate(model: &AppModel) -> Result<()> {
             .keys()
             .map(|key| env_key(key))
             .collect::<BTreeSet<_>>();
+        if resource.replicas > 1 {
+            for reserved in ["TANZANITE_INSTANCE_NAME", "TANZANITE_REPLICA_INDEX"] {
+                ensure!(
+                    env_keys.insert(env_key(reserved)),
+                    "environment variable '{reserved}' is reserved for replicas of '{name}'"
+                );
+            }
+        }
         for ep in &resource.endpoints {
             ensure!(
                 valid_name(&ep.name) && !matches!(ep.target, EndpointTarget::Fixed(0)),
@@ -699,6 +816,12 @@ fn validate(model: &AppModel) -> Result<()> {
                 &resource.wait_for_ready,
                 ResourceLifecycle::Service,
                 "wait()",
+                "service",
+            ),
+            (
+                &resource.wait_for_start,
+                ResourceLifecycle::Service,
+                "wait_start()",
                 "service",
             ),
             (

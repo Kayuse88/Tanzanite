@@ -3,14 +3,12 @@
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
 use futures_util::{future, FutureExt};
 use reqwest::{redirect, Client};
 use tanzanite::{
-    service_name, AppModel, HealthCheck, HealthCheckContext, HealthReport, HealthStatus,
-    ResourceSpec,
+    AppModel, HealthCheck, HealthCheckContext, HealthReport, HealthStatus, ResourceSpec,
 };
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
@@ -18,13 +16,13 @@ use tokio::time::{sleep, timeout};
 
 use crate::observe::Observation;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const HEALTHY_INTERVAL: Duration = Duration::from_secs(2);
-const RETRY_INTERVAL: Duration = Duration::from_millis(500);
-
 /// The Host owns these workers for the duration of the session, including
 /// startup and resource commands. Dropping the set cancels in-flight probes.
-pub(crate) fn start(model: &AppModel, observed: &Arc<Observation>) -> Result<JoinSet<()>> {
+pub(crate) fn start(
+    model: &AppModel,
+    observed: &Arc<Observation>,
+    ca: Option<&[u8]>,
+) -> Result<JoinSet<()>> {
     let mut workers = JoinSet::new();
     let mut checked = model
         .resources
@@ -34,7 +32,7 @@ pub(crate) fn start(model: &AppModel, observed: &Arc<Observation>) -> Result<Joi
     if checked.peek().is_none() {
         return Ok(workers);
     }
-    let http = http_client()?;
+    let http = http_client(ca)?;
     for spec in checked {
         let http = http.clone();
         let observed = observed.clone();
@@ -59,6 +57,7 @@ async fn monitor(
     http: &Client,
     reset: &tokio_util::sync::CancellationToken,
 ) {
+    let mut failures = 0u32;
     loop {
         if !observed
             .status(spec)
@@ -67,38 +66,57 @@ async fn monitor(
             observed.change_or_tick().await;
             continue;
         }
-        let report = match context(spec, observed) {
-            Some(ctx) => check_all(spec, &ctx, http).await,
+        let mut report = match contexts(spec, observed) {
+            Some(instances) => worst(
+                future::join_all(instances.iter().map(|ctx| check_all(spec, ctx, http))).await,
+            ),
             None => HealthReport::unhealthy("Waiting for backend endpoint addresses"),
         };
         let interval = if report.status == HealthStatus::Healthy {
-            HEALTHY_INTERVAL
+            failures = 0;
+            spec.health_policy.interval
         } else {
-            RETRY_INTERVAL
+            failures = failures.saturating_add(1);
+            if failures <= spec.health_policy.retries {
+                report.status = HealthStatus::Checking;
+            }
+            spec.health_policy.retry_interval
         };
         observed.record_health(&spec.name, reset, report);
         sleep(interval).await;
     }
 }
 
-fn http_client() -> reqwest::Result<Client> {
-    Client::builder()
+fn http_client(ca: Option<&[u8]>) -> reqwest::Result<Client> {
+    let mut builder = Client::builder();
+    if let Some(pem) = ca {
+        builder = builder.add_root_certificate(reqwest::Certificate::from_pem(pem)?);
+    }
+    builder
         .no_proxy()
         .redirect(redirect::Policy::none())
         .pool_max_idle_per_host(0)
         .build()
 }
 
-fn context(spec: &ResourceSpec, observed: &Observation) -> Option<HealthCheckContext> {
-    let mut endpoints = BTreeMap::new();
+fn contexts(spec: &ResourceSpec, observed: &Observation) -> Option<Vec<HealthCheckContext>> {
+    let mut instances = spec
+        .instances()
+        .map(|resource| HealthCheckContext {
+            resource,
+            endpoints: BTreeMap::new(),
+        })
+        .collect::<Vec<_>>();
     for ep in &spec.endpoints {
-        let address = observed.back(&service_name(&spec.name, &ep.name)).ok()??;
-        endpoints.insert(ep.name.clone(), address);
+        let addresses = observed.backends(spec, &ep.name).ok()?;
+        if addresses.len() != instances.len() {
+            return None;
+        }
+        for (ctx, address) in instances.iter_mut().zip(addresses) {
+            ctx.endpoints.insert(ep.name.clone(), address);
+        }
     }
-    Some(HealthCheckContext {
-        resource: spec.name.clone(),
-        endpoints,
-    })
+    Some(instances)
 }
 
 async fn check_all(spec: &ResourceSpec, ctx: &HealthCheckContext, http: &Client) -> HealthReport {
@@ -120,7 +138,12 @@ async fn check_all(spec: &ResourceSpec, ctx: &HealthCheckContext, http: &Client)
                 HealthCheck::Http { path, .. } => {
                     let address = ctx.endpoints[endpoint.unwrap()];
                     // Never include the request URL, query, or response body in diagnostics.
-                    match http.get(format!("http://{address}{path}")).send().await {
+                    let tls = spec.endpoints.iter().any(|ep| {
+                        Some(ep.name.as_str()) == endpoint
+                            && ep.scheme().eq_ignore_ascii_case("https")
+                    });
+                    let scheme = if tls { "https" } else { "http" };
+                    match http.get(format!("{scheme}://{address}{path}")).send().await {
                         Ok(r) if r.status().is_success() => HealthReport::healthy(),
                         Ok(r) => HealthReport::unhealthy(format!("returned {}", r.status())),
                         Err(_) => HealthReport::unhealthy("request failed"),
@@ -129,7 +152,11 @@ async fn check_all(spec: &ResourceSpec, ctx: &HealthCheckContext, http: &Client)
                 HealthCheck::Custom { check, .. } => check(ctx.clone()).await,
             }
         };
-        let mut report = match timeout(PROBE_TIMEOUT, AssertUnwindSafe(probe).catch_unwind()).await
+        let mut report = match timeout(
+            spec.health_policy.timeout,
+            AssertUnwindSafe(probe).catch_unwind(),
+        )
+        .await
         {
             Ok(Ok(report)) => report,
             Ok(Err(_)) => HealthReport::unhealthy("check panicked"),
@@ -144,6 +171,10 @@ async fn check_all(spec: &ResourceSpec, ctx: &HealthCheckContext, http: &Client)
         report
     }))
     .await;
+    worst(reports)
+}
+
+fn worst(reports: Vec<HealthReport>) -> HealthReport {
     // Only an entirely healthy set opens the readiness gate.
     reports
         .into_iter()
@@ -169,8 +200,8 @@ mod tests {
             .health_check("cache", |_| async { HealthReport::degraded("slow") })
             .health_check("queue", |_| async { HealthReport::unhealthy("offline") });
         let mut spec = host.model().resources.remove(0);
-        let http = http_client().unwrap();
-        let ctx = context(&spec, &Observation::default()).unwrap();
+        let http = http_client(None).unwrap();
+        let ctx = contexts(&spec, &Observation::default()).unwrap().remove(0);
         for expected in [
             HealthReport::unhealthy("queue: offline"),
             HealthReport::degraded("cache: slow"),
@@ -187,8 +218,8 @@ mod tests {
         host.add_process("worker", "run")
             .health_check("queue", |_| future::pending::<HealthReport>());
         let spec = &host.model().resources[0];
-        let ctx = context(spec, &Observation::default()).unwrap();
-        let report = check_all(spec, &ctx, &http_client().unwrap()).await;
+        let ctx = contexts(spec, &Observation::default()).unwrap().remove(0);
+        let report = check_all(spec, &ctx, &http_client(None).unwrap()).await;
         assert_eq!(report, HealthReport::unhealthy("queue: check timed out"));
     }
 }

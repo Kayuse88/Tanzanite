@@ -31,8 +31,9 @@ export async function api(path: `/api/${string}`, options: RequestInit = {}) {
 }
 
 export async function controlResource(id: string, name: string, action: ResourceAction) {
+  const path = typeof action === 'string' ? action : 'commands/' + encodeURIComponent(action.command);
   const response = await api(
-    `/api/sessions/${encodeURIComponent(id)}/resources/${encodeURIComponent(name)}/${action}`,
+    `/api/sessions/${encodeURIComponent(id)}/resources/${encodeURIComponent(name)}/${path}`,
     { method: 'POST' }
   );
   if (!response.ok) throw new Error((await response.text()).trim() || `Host returned HTTP ${response.status}.`);

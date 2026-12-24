@@ -1,0 +1,26 @@
+[package]
+name = "tanzanite-testing"
+version.workspace = true
+edition.workspace = true
+description = "Integration test fixtures and HTTP clients for Tanzanite applications"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tanzanite-host.workspace = true
+anyhow = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring","tls12"] }
+tanzanite = { path = "../tanzanite", features = ["http"] }
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+tempfile = "3"
+tanzanite-redis = { path = "../tanzanite-redis" }
+tanzanite-postgres = { path = "../tanzanite-postgres" }
+tanzanite-mysql = { path = "../tanzanite-mysql" }

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buckets,
+  mermaid,
   endpointUrl,
   groupTraces,
   selectTelemetry,
@@ -144,4 +145,52 @@ test('links are limited to web endpoints on loopback and exit failures are visib
     stateClass({ ...exampleSession(0).resources[0], state: 'Exited', message: 'exit code 1' }),
     'error'
   );
+});
+
+test('Mermaid export respects filtered nodes and contains no commands or paths', () => {
+  const [web, api] = exampleSession(0).resources;
+  assert.equal(mermaid([web, api]), 'flowchart LR\n  r0["web-frontend"]\n  r1["api-service"]\n  r0 --> r1\n');
+});
+
+test('a custom command reserves controls and retains health and process identity', () => {
+  const [web] = exampleSession(0).resources;
+  const busy = transitioning({ ...web, commands: ['refresh'] }, { command: 'refresh' });
+  assert.equal(busy.pid, web.pid);
+  assert.equal(busy.health, web.health);
+  assert.equal(busy.executing, 'refresh');
+  assert.deepEqual(busy.actions, []);
+  assert.deepEqual(busy.commands, []);
+});
+
+test('demo distributions count the same requests as the API spans', () => {
+  const data = demoTelemetry(1800000, 5);
+  const counts = data.metrics.filter((m) => m.distribution);
+  assert.ok(counts.length > 0);
+  for (const point of counts) {
+    const calls = data.spans.filter(
+      (span) => span.service === point.service && span.start >= point.time && span.start < point.time + 15000
+    );
+    assert.equal(point.value, calls.length);
+    const buckets = point.distribution!.buckets;
+    assert.equal(buckets.reduce((sum, b) => sum + b.count, 0), calls.length);
+    for (const b of buckets) {
+      assert.equal(b.count, calls.filter(
+        (s) => s.duration > (b.lower ?? -Infinity) && s.duration <= (b.upper ?? Infinity)
+      ).length);
+    }
+  }
+});
+
+test('all demo replicas follow the logical resource through stop and restart', () => {
+  const initial = exampleSession(0);
+  const stopped = demoAction(initial, 'worker', 'stop');
+  const started = demoAction(stopped, 'worker', 'start');
+  for (const session of [stopped, started]) {
+    const worker = session.resources.find((r) => r.name === 'worker')!;
+    assert.equal(worker.pid, null);
+    assert.deepEqual(Object.values(worker.replicas!), [worker.state, worker.state, worker.state]);
+    const sources = new Set(demoTelemetry(1800000, 5).logs
+      .filter((l) => l.service === 'worker').map((l) => l.attributes['service.instance.id']));
+    assert.deepEqual(sources, new Set(Object.keys(worker.replicas!)));
+  }
 });

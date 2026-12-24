@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from './ResourceIcon.svelte';
-  import { healthColors, stateClass } from './model';
+  import { download, healthColors, mermaid, stateClass } from './model';
   import type { Resource } from './types';
 
   let { resources, inspect }: { resources: Resource[]; inspect: (resource: Resource) => void } = $props();
@@ -223,6 +223,8 @@
       Depends on
     </span>
   {/if}
+  <button class="btn export" title="Download the visible graph as Mermaid"
+    onclick={() => download(mermaid(resources), 'tanzanite.mmd')}>Export Mermaid</button>
   <div class="zoom">
     <button aria-label="Zoom out" disabled={scale <= 0.3} onclick={() => (scale = Math.max(0.3, scale - 0.1))}
       >−</button
@@ -244,6 +246,7 @@
 </div>
 
 <style>
+  .export { position: absolute; top: 14px; right: 14px; font-size: 12px; background: var(--surface); }
   .graph {
     position: relative;
     height: clamp(370px, 58dvh, 700px);

@@ -241,7 +241,7 @@ jobs:
     name: Publish to crates.io
     needs: bundles
     if: &publish >-
-      github.repository == 'Kayuse88/Tanzanite' &&
+      github.repository == 'Kayuse88/tanzanite' &&
       github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
       !github.event.deleted
     runs-on: ubuntu-24.04

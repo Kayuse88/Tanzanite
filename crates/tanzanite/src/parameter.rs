@@ -119,10 +119,20 @@ impl AppModel {
                 !names.contains(name),
                 "resource '{name}' conflicts with parameter '{name}'"
             );
+            if let crate::ResourceKindSpec::Container { options, .. } = &resource.kind {
+                if let Some(key) = &options.data_password {
+                    ensure!(
+                        self.parameters.iter().any(|p| &p.name == key
+                            && p.kind == ParameterKind::Secret
+                            && !p.optional),
+                        "data store '{name}' requires a non-optional secret for its password"
+                    );
+                }
+            }
             for value in resource.env.values().chain(&resource.connection_string) {
                 for part in value.parts() {
                     match part {
-                        EnvValue::Parameter(key) => ensure!(
+                        EnvValue::Parameter(key) | EnvValue::UrlParameter(key) => ensure!(
                             names.contains(key.as_str()),
                             "'{name}' references unknown parameter '{key}'"
                         ),
@@ -199,13 +209,18 @@ pub struct Parameter<'a> {
 }
 
 impl Parameter<'_> {
-    fn name(self) -> String {
+    pub(crate) fn name(self) -> String {
         self.builder.edit_parameters(|p| p[self.index].name.clone())
     }
 
     fn update(self, apply: impl FnOnce(&mut ParameterSpec)) -> Self {
         self.builder.edit_parameters(|p| apply(&mut p[self.index]));
         self
+    }
+
+    /// Escape a single component in a URI, including separators such as @ and /.
+    pub fn url_encoded(self) -> EnvValue {
+        EnvValue::UrlParameter(self.name())
     }
 
     /// Read only this Host environment variable in place of the standard keys.

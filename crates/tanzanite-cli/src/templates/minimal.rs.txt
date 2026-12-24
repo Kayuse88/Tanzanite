@@ -1,0 +1,8 @@
+use tanzanite_host::Host;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let host = Host::new();
+    host.add_process("check", "rustc").arg("--version").run_to_completion();
+    host.build()?.run().await
+}

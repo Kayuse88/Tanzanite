@@ -49,6 +49,14 @@
   <ResourceActions {resource} {execute} />
   {@render children()}
   <dl>
+    {#if resource.replicas}
+      <dt>Replicas</dt>
+      <dd>
+        {#each Object.entries(resource.replicas) as [name, state]}
+          <div>{name} · {state}</div>
+        {/each}
+      </dd>
+    {/if}
     <dt>Status</dt>
     <dd><span class={'status ' + stateClass(resource)}><i></i>{resource.state}</span></dd>
     {#if resource.health}
