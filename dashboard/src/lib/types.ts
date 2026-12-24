@@ -4,6 +4,7 @@ export type HealthStatus = 'Checking' | 'Healthy' | 'Degraded' | 'Unhealthy';
 export interface Resource {
   name: string;
   kind: string;
+  lifetime?: 'Session' | 'Persistent';
   state: string;
   health?: HealthStatus;
   health_message?: string;

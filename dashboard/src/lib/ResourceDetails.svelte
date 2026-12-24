@@ -62,6 +62,8 @@
     <dd>{resource.kind}</dd>
     {#if resource.command}<dt>{resource.kind === 'container' ? 'Image' : 'Executable'}</dt>
       <dd><code>{resource.command}</code></dd>{/if}
+    {#if resource.lifetime}<dt>Lifetime</dt>
+      <dd>{resource.lifetime}</dd>{/if}
     {#if resource.pid}<dt>Process ID</dt>
       <dd><code>{resource.pid}</code></dd>{/if}
     {#if resource.message}<dt>Message</dt>

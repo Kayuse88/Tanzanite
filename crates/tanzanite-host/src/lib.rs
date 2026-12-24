@@ -26,8 +26,9 @@ use std::ops::{Deref, DerefMut};
 use anyhow::Result;
 use tanzanite::ProcessPreparation;
 pub use tanzanite::{
-    AppModel, Container, EndpointRef, EndpointTarget, EnvValue, HealthCheck, HealthCheckContext,
-    HealthReport, HealthStatus, Process, Resource, ResourceBuilder, ResourceRef, ServiceReference,
+    AppModel, Container, ContainerLifetime, ContainerMount, ContainerOptions, EndpointRef,
+    EndpointTarget, EnvValue, HealthCheck, HealthCheckContext, HealthReport, HealthStatus,
+    MountSource, Process, Resource, ResourceBuilder, ResourceRef, ServiceReference,
 };
 
 /// Declare local resources and their dependencies before building an application.

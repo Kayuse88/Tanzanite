@@ -22,6 +22,7 @@ mod builder;
 pub mod cache;
 #[cfg(feature = "cargo")]
 pub mod cargo;
+mod container;
 pub mod discovery;
 mod health;
 mod reference;
@@ -29,6 +30,7 @@ mod session;
 pub use builder::{
     service_name, Container, Process, ProcessPreparation, Resource, ResourceBuilder,
 };
+pub use container::{ContainerLifetime, ContainerMount, ContainerOptions, MountSource};
 pub use health::{HealthCheck, HealthCheckContext, HealthReport, HealthStatus};
 pub use reference::ServiceReference;
 pub use session::{host_path, runtime_dir, sessions_dir};
@@ -75,6 +77,12 @@ pub struct ResourceSpec {
 }
 
 impl ResourceSpec {
+    /// Whether the container can stay running after the Host exits.
+    pub fn is_persistent_container(&self) -> bool {
+        matches!(&self.kind, ResourceKindSpec::Container { options, .. }
+            if options.lifetime == ContainerLifetime::Persistent)
+    }
+
     /// The resources that gate launch. Address injection alone does not impose an order.
     pub fn wait_dependencies(&self) -> impl Iterator<Item = &str> {
         self.wait_for.iter().map(|e| e.resource.as_str()).chain(
@@ -102,6 +110,7 @@ pub enum ResourceKindSpec {
     },
     Container {
         image: String,
+        options: ContainerOptions,
     },
 }
 

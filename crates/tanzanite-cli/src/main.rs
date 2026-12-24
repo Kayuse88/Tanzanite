@@ -47,13 +47,13 @@ enum Action {
     },
     /// Start a stopped service in a running Host
     ///
-    /// Containers are recreated. Data stored only inside the old container may be lost.
+    /// Containers may be recreated. Use volumes or bind mounts to keep data.
     Start(ResourceTarget),
     /// Stop one service and leave the Host running
     Stop(ResourceTarget),
     /// Restart one service in a running Host
     ///
-    /// Containers are recreated. Data stored only inside the old container may be lost.
+    /// Containers may be recreated. Use volumes or bind mounts to keep data.
     Restart(ResourceTarget),
 }
 

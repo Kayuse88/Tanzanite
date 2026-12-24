@@ -1,5 +1,6 @@
 //! Private DCP network for containers that exchange endpoint references.
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -18,13 +19,19 @@ pub(crate) fn alias(resource: &str) -> String {
 }
 
 impl DcpClient {
-    pub(crate) async fn create_network(&self, run_id: Uuid) -> Result<()> {
+    pub(crate) async fn create_network(
+        &self,
+        run_id: Uuid,
+        persistent_host: Option<&Path>,
+    ) -> Result<()> {
+        let id = persistent_host.map_or_else(|| run_id.to_string(), super::container::host_id);
         self.create(
             Kind::Network,
             NETWORK,
             &[],
             json!({
-                "networkName": format!("tanzanite-{run_id}"), "ipv6": false
+                "networkName": format!("tanzanite-{id}"), "ipv6": false,
+                "persistent": persistent_host.is_some()
             }),
         )
         .await?;

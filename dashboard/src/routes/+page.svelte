@@ -499,8 +499,13 @@
 {:else if modal === 'stop' && session && !demo}
   <Modal title="Stop Host session?" {close}>
     <p>
-      All resources in <strong>{workspace(session)}</strong> ({session.id.slice(0, 8)}) will stop. Run
-      <code>tanzanite run</code> again to start a new session.
+      This ends the session for <strong>{workspace(session)}</strong> ({session.id.slice(0, 8)}).
+      {#if session.resources.some((r) => r.lifetime === 'Persistent')}
+        Processes and session containers will stop. Running persistent containers will stay up.
+      {:else}
+        All resources will stop.
+      {/if}
+      Run <code>tanzanite run</code> again to start a new session.
     </p>
     <div class="actions confirm">
       <button class="btn" onclick={close}>Cancel</button><button

@@ -43,7 +43,19 @@ Run `tanzanite run` in the project directory. For a long-running service, try [H
 
 The dashboard opens automatically for local services. Use `tanzanite run --no-open` to skip the browser or `--no-dashboard` to disable the dashboard and telemetry receiver.
 
-After startup, use the dashboard’s **Resources** list or run `tanzanite stop web`, `tanzanite start web` or `tanzanite restart web` to control one service. Other services keep running and published addresses stay the same. One-off tasks are excluded. Starting or restarting a container recreates it and may discard data stored inside it.
+After startup, use the dashboard’s **Resources** list or run `tanzanite stop web`, `tanzanite start web` or `tanzanite restart web` to control one service. Other services keep running and published addresses stay the same. One-off tasks are excluded. Starting or restarting a container can recreate it. Use a named volume or bind mount to keep data.
+
+## Configure a container
+
+```rust
+host.add_container("cache", "redis:7")
+    .volume("myapp-redis-data", "/data")
+    .entrypoint("redis-server")
+    .args(["--appendonly", "yes"])
+    .endpoint("redis", 6379);
+```
+
+The default `Session` lifetime removes the container when the Host exits and keeps the named volume. Add `.lifetime(tanzanite_host::ContainerLifetime::Persistent)` to leave the container running for reuse. Use `.bind_mount()` or `.bind_mount_read_only()` to mount an existing file or directory from the Host. See [container storage and lifetime](https://github.com/Kayuse88/Tanzanite#container-storage-and-lifetime).
 
 ## Discover a service
 

@@ -15,8 +15,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tanzanite::{
-    sessions_dir, AppModel, EnvValue, ResourceKindSpec, ResourceSpec, ResourceStatus,
-    SessionDescriptor,
+    sessions_dir, AppModel, ContainerLifetime, EnvValue, ResourceKindSpec, ResourceSpec,
+    ResourceStatus, SessionDescriptor,
 };
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
@@ -62,6 +62,8 @@ pub(crate) struct ResourceView {
     #[serde(flatten)]
     status: ResourceStatus,
     command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lifetime: Option<ContainerLifetime>,
     dependencies: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     endpoint_schemes: BTreeMap<String, String>,
@@ -71,19 +73,25 @@ pub(crate) struct ResourceView {
 
 impl ResourceView {
     fn new(spec: &ResourceSpec, observed: &Observation) -> Result<Self> {
-        // Only project the display name. Paths, arguments and environment values
-        // may contain credentials or other private information.
-        let command = match &spec.kind {
-            ResourceKindSpec::Container { image } => image.clone(),
-            ResourceKindSpec::Process { program, .. } => program
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
+        // Keep private paths, mount sources, arguments and environment values
+        // out of the dashboard and exported snapshots.
+        let (command, lifetime) = match &spec.kind {
+            ResourceKindSpec::Container { image, options } => {
+                (image.clone(), Some(options.lifetime))
+            }
+            ResourceKindSpec::Process { program, .. } => (
+                program
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                None,
+            ),
         };
         Ok(Self {
             status: observed.status(spec)?,
             command,
+            lifetime,
             actions: &[],
             generation: 0,
             endpoint_schemes: spec
@@ -246,6 +254,10 @@ mod tests {
         let app = Host::new();
         let cache = app
             .add_container("cache", "redis:7")
+            .lifetime(ContainerLifetime::Persistent)
+            .entrypoint("/private/server")
+            .args(["--password", "secret"])
+            .bind_mount_read_only("private/files", "/conf")
             .endpoint("redis", 6379)
             .get_endpoint("redis");
         let db = app
@@ -272,6 +284,10 @@ mod tests {
         let resources = &app.model().resources;
         let cache = view(&resources[0]);
         assert_eq!(cache["command"], "redis:7");
+        assert_eq!(cache["lifetime"], "Persistent");
+        assert_eq!(view(&resources[1])["lifetime"], "Session");
+        assert!(!cache.to_string().contains("private"));
+        assert!(!cache.to_string().contains("secret"));
         assert_eq!(cache["dependencies"], json!([]));
 
         let api = view(&resources[3]);

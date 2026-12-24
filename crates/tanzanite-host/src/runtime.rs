@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::dcp::{DcpClient, DcpSession, DcpStartCancelled, Kind};
+use crate::dcp::{ContainerRequest, DcpClient, DcpSession, DcpStartCancelled, Kind};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::{future, stream, TryStreamExt};
 use tanzanite::{
-    AppModel, EndpointTarget, HealthStatus, ResourceKindSpec, ResourceLifecycle, ResourceSpec,
-    ResourceStatus, SessionDescriptor,
+    AppModel, HealthStatus, ResourceKindSpec, ResourceLifecycle, ResourceSpec, ResourceStatus,
+    SessionDescriptor,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -270,7 +270,7 @@ async fn run_resources(api: &Api, current: &Path, deadline: Duration, run_id: Uu
     .context("timed out creating DCP services")??;
     timeout(
         deadline,
-        discovery.provision(model, client, observed, run_id),
+        discovery.provision(model, client, observed, run_id, current),
     )
     .await
     .context("timed out preparing DCP container network and tunnels")??;
@@ -330,16 +330,20 @@ async fn apply_action(
     current: &Path,
     discovery: &Discovery,
 ) -> Result<()> {
-    let (client, observed) = (&api.client, &api.observed);
     if action == Action::Stop {
-        client.stop_workload(kind(spec), &spec.name).await?;
-        while observed.registered(spec) && !terminal(&observed.status(spec)?.state) {
-            observed.change_or_tick().await;
-        }
-        observed.reset_health(&spec.name);
+        stop_workload(spec, api).await?;
+        api.observed.reset_health(&spec.name);
         return Ok(());
     }
     launch_one(spec, api, current, Some(action), discovery).await
+}
+
+async fn stop_workload(spec: &ResourceSpec, api: &Api) -> Result<()> {
+    api.client.stop_workload(kind(spec), &spec.name).await?;
+    while api.observed.registered(spec) && !terminal(&api.observed.status(spec)?.state) {
+        api.observed.change_or_tick().await;
+    }
+    Ok(())
 }
 
 fn ready(spec: &ResourceSpec, status: &ResourceStatus) -> bool {
@@ -476,6 +480,10 @@ async fn launch_one(
                     terminal(&observed.status(spec)?.state),
                     "resource is no longer stopped"
                 );
+            } else if spec.is_persistent_container() {
+                // Deleting a persistent DCP registration only detaches it. Stop
+                // the running container first so Restart actually runs it again.
+                stop_workload(spec, api).await?;
             }
             client.delete_workload(kind(spec), &spec.name).await?;
             // Drain the old status before waiting for this name to run again.
@@ -489,25 +497,11 @@ async fn launch_one(
         Ok::<(), anyhow::Error>(())
     };
     match &spec.kind {
-        ResourceKindSpec::Container { image } => {
-            let ports = spec
-                .endpoints
-                .iter()
-                .map(|e| match e.target {
-                    EndpointTarget::Fixed(port) => Ok((service_name(&spec.name, &e.name), port)),
-                    EndpointTarget::Dynamic { .. } => bail!("container target ports must be fixed"),
-                })
-                .collect::<Result<Vec<_>>>()?;
+        ResourceKindSpec::Container { .. } => {
+            let request =
+                ContainerRequest::prepare(spec, current, &env_vars, discovery.network(&spec.name))?;
             remove_previous.await?;
-            client
-                .create_container(
-                    &spec.name,
-                    image,
-                    &ports,
-                    &env_vars,
-                    discovery.network(&spec.name),
-                )
-                .await?
+            request.register(client).await?;
         }
         ResourceKindSpec::Process { program, args, cwd } => {
             let ports = spec

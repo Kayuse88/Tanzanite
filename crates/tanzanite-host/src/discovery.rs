@@ -1,6 +1,7 @@
 //! Materialize references using the network visible to each consumer.
 //! DCP Services and tunnel ports belong to the run, not to an individual PID.
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use tanzanite::{
@@ -26,6 +27,7 @@ impl Discovery {
         client: &DcpClient,
         observed: &Observation,
         run_id: Uuid,
+        host: &Path,
     ) -> Result<()> {
         let mut servers = BTreeSet::new();
         for consumer in &model.resources {
@@ -47,7 +49,14 @@ impl Discovery {
         if self.members.is_empty() {
             return Ok(());
         }
-        client.create_network(run_id).await?;
+        // Only networks with persistent members need a stable engine identity.
+        let persistent = model
+            .resources
+            .iter()
+            .any(|r| self.members.contains(&r.name) && r.is_persistent_container());
+        client
+            .create_network(run_id, persistent.then_some(host))
+            .await?;
         if !servers.is_empty() {
             for server in &servers {
                 while observed.front(server)?.is_none() {

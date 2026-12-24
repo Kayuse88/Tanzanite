@@ -317,32 +317,6 @@ impl DcpClient {
         .await
     }
 
-    pub async fn create_container(
-        &self,
-        name: &str,
-        image: &str,
-        ports: &[(String, u16)],
-        env: &[(String, String)],
-        network: Option<&str>,
-    ) -> Result<()> {
-        let mut published: Vec<_> = ports.iter().map(|(_, p)| *p).collect();
-        published.sort_unstable();
-        published.dedup();
-        let bindings: Vec<_> = published
-            .into_iter()
-            .map(|p| json!({"containerPort":p,"hostIP":"127.0.0.1","protocol":"TCP"}))
-            .collect();
-        let producers: Vec<_> = ports
-            .iter()
-            .map(|(service, port)| json!({"serviceName":service,"port":port}))
-            .collect();
-        let mut spec = json!({"image":image,"mode":"session","ports":bindings,"env":env_vars(env)});
-        if let Some(network) = network {
-            spec["networks"] = json!([{"name": network, "aliases": [super::network::alias(name)]}]);
-        }
-        self.create(Kind::Container, name, &producers, spec).await
-    }
-
     pub async fn create_executable(
         &self,
         name: &str,
@@ -426,11 +400,11 @@ impl DcpClient {
     }
 }
 
-fn literal(text: &str) -> String {
+pub(super) fn literal(text: &str) -> String {
     // DCP evaluates Go template actions in all arguments and env values.
     text.replace("{{", "{{\"{{\"}}")
 }
-fn env_vars(env: &[(String, String)]) -> Vec<Value> {
+pub(super) fn env_vars(env: &[(String, String)]) -> Vec<Value> {
     env.iter()
         .map(|(key, value)| json!({"name":key,"value":literal(value)}))
         .collect()

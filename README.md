@@ -49,7 +49,7 @@ curl http://127.0.0.1:51342/
 ./target/tanzanite-bin/tanzanite logs web
 ```
 
-The response is `Hello from Tanzanite!`, and the server logs show `GET /`. Use `logs web --follow` to stream new output. If you have several runs in the workspace, pass `--run <id>` to `ps` or `logs`. Press Ctrl+C in the first terminal to stop the session and its resources.
+The response is `Hello from Tanzanite!`, and the server logs show `GET /`. Use `logs web --follow` to stream new output. If you have several runs in the workspace, pass `--run <id>` to `ps` or `logs`. Press Ctrl+C in the first terminal to stop the session. Containers explicitly configured as persistent can keep running.
 
 ## Control one resource
 
@@ -66,7 +66,7 @@ Use **Stop** or **Restart** for a running service and **Start** for a stopped or
 
 The Host keeps the published endpoint addresses and leaves other resources running. Clients may see connection failures while a dependency is down. Start any stopped dependencies first. If you configure a resource with `.wait(service)`, the service must also be healthy before you can start or restart that resource. A restart uses the prepared executable and checks readiness again. It skips project builds and one-off startup tasks. Stopping a service keeps its last console output available until the next start.
 
-**Container data** can be lost when you start or restart a container. Tanzanite creates a new container from the declared image. Save any data you need outside the container first.
+Starting or restarting a container may recreate it. Use a [named volume or bind mount](#container-storage-and-lifetime) for files that must survive replacement.
 
 ## Local dashboard
 
@@ -134,6 +134,40 @@ app.run().await
 `build()` consumes the Host, validates the declarations and returns an `Application`. Its `model()` method borrows the finalized declarations. During configuration, `host.model()` returns an owned snapshot that stays unchanged as you add resources. Compiling registered Cargo projects, opening the dashboard and starting DCP all wait until `run()`.
 
 `tanzanite run` builds and launches the Host. Before starting DCP, the Host builds the projects registered with `add_rust_app()`. DCP launches the executable reported by Cargo directly, so `tanzanite ps` shows the service process PID. The Host resolves manifest paths relative to its working directory. By default, each service runs in the directory containing its manifest. To select a workspace member or binary, use an expression such as `host.add_rust_app("jobs", tanzanite_rust::RustApp::new("../Cargo.toml").package("backend").bin("worker"))`.
+
+### Container storage and lifetime
+
+This Host uses a named volume for Redis data and reads an existing `redis.conf` file from the Host package directory. It leaves Redis running when the Host exits.
+
+```rust
+use tanzanite_host::{ContainerLifetime, Host};
+
+let host = Host::new();
+let cache = host.add_container("cache", "redis:7")
+    .volume("myapp-redis-data", "/data")
+    .bind_mount_read_only("redis.conf", "/etc/redis/redis.conf")
+    .lifetime(ContainerLifetime::Persistent)
+    .entrypoint("redis-server")
+    .args(["/etc/redis/redis.conf", "--appendonly", "yes"])
+    .endpoint("redis", 6379)
+    .tcp_health_check("redis");
+```
+
+| Method | Behavior |
+|---|---|
+| `.volume(name, target)` | Create or reuse an engine volume under the exact name supplied. Use a project-specific name to avoid sharing data across projects. |
+| `.bind_mount(source, target)` | Mount an existing file or directory. Relative sources resolve from the Host package directory at launch. Writes affect the host filesystem. |
+| `.volume_read_only(name, target)` and `.bind_mount_read_only(source, target)` | Prevent writes through this mount. |
+| `.entrypoint(executable)` | Override the image entrypoint with a single executable. |
+| `.arg(value)` and `.args(values)` | Append literal arguments in order, preserving spaces. Supplying arguments replaces the image's default command. These methods also work on processes. |
+
+Each mount needs a unique absolute container path below `/`. The builder validates mount targets, volume names and commands during `build()`. The Host checks bind sources before launching or replacing a container.
+
+**Session** is the default lifetime. The container is removed when the Host exits. Named volumes and bind-mounted files survive with either lifetime.
+
+**Persistent** keeps a running container available for reuse across Host sessions. The engine name is `tanzanite-<resource>-<host-id>`, where the ID comes from the canonical Host directory. A shared discovery network with a persistent member is also retained. DCP can recreate the container if its configuration changes. Published service addresses belong to the current Host session, so use `.reference()` or check `tanzanite ps` on each run.
+
+Use `tanzanite stop cache` while the Host is running to stop Redis explicitly. After the Host exits, use Docker or Podman to manage leftover containers, networks and volumes.
 
 ### Declare and retrieve endpoints
 
@@ -439,12 +473,13 @@ TANZANITE_DCP_PATH=/absolute/path/to/dcp TANZANITE_TEST_TURBO=/absolute/path/to/
   cargo test --locked -p tanzanite-cli --test pnpm_install -- --ignored
 ```
 
-The Redis and container discovery tests need a running container engine with `redis:7` already pulled. Set `TANZANITE_TEST_ENGINE` to the engine DCP is using so the tests can inspect the containers. The discovery test also builds a DCP tunnel client. For an offline build set `TANZANITE_TUNNEL_BASE_IMAGE=redis:7` to reuse the local image. For Docker Desktop, run the following commands.
+The Redis, container options and container discovery tests need a running container engine with `redis:7` already pulled. Set `TANZANITE_TEST_ENGINE` to the engine DCP is using so the tests can inspect the containers. The discovery test also builds a DCP tunnel client. For an offline build set `TANZANITE_TUNNEL_BASE_IMAGE=redis:7` to reuse the local image. For Docker Desktop, run the following commands.
 
 ```sh
 docker pull redis:7
 TANZANITE_TEST_CLI="$PWD/target/tanzanite-bin/tanzanite" TANZANITE_TEST_ENGINE=docker \
   cargo test --locked -p tanzanite-cli --test redis_e2e -- --ignored
+TANZANITE_TEST_ENGINE=docker cargo test --locked -p tanzanite-host --test container_options -- --ignored
 TANZANITE_TEST_ENGINE=docker cargo test --locked -p tanzanite-host --test container_discovery -- --ignored
 ```
 

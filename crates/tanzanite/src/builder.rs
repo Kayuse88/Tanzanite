@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::{
-    AppModel, EndpointRef, EndpointSpec, EndpointTarget, EnvValue, HealthCheck, HealthCheckContext,
-    HealthReport, ResourceKindSpec, ResourceLifecycle, ResourceRef, ResourceSpec, ServiceReference,
+    AppModel, ContainerLifetime, ContainerMount, ContainerOptions, EndpointRef, EndpointSpec,
+    EndpointTarget, EnvValue, HealthCheck, HealthCheckContext, HealthReport, MountSource,
+    ResourceKindSpec, ResourceLifecycle, ResourceRef, ResourceSpec, ServiceReference,
 };
 
 /// A deferred process build that yields its executable path.
@@ -103,6 +104,7 @@ impl ResourceBuilder {
             name.into(),
             ResourceKindSpec::Container {
                 image: image.into(),
+                options: ContainerOptions::default(),
             },
             None,
         )
@@ -235,15 +237,6 @@ impl Resource<'_, Process> {
         self.endpoint(name, port_env.into())
     }
 
-    pub fn arg(self, value: impl Into<String>) -> Self {
-        let value = value.into();
-        self.update(|spec| {
-            if let ResourceKindSpec::Process { args, .. } = &mut spec.kind {
-                args.push(value);
-            }
-        })
-    }
-
     pub fn cwd(self, value: impl Into<PathBuf>) -> Self {
         let value = value.into();
         self.update(|spec| {
@@ -254,12 +247,102 @@ impl Resource<'_, Process> {
     }
 }
 
+impl Resource<'_, Container> {
+    fn configure(self, apply: impl FnOnce(&mut ContainerOptions)) -> Self {
+        self.update(|spec| {
+            if let ResourceKindSpec::Container { options, .. } = &mut spec.kind {
+                apply(options);
+            }
+        })
+    }
+
+    fn mount(self, source: MountSource, target: String, read_only: bool) -> Self {
+        self.configure(|options| {
+            options.mounts.push(ContainerMount {
+                source,
+                target,
+                read_only,
+            });
+        })
+    }
+
+    /// Mount a named volume at an absolute path inside the container.
+    /// The volume can be reused across Host sessions with either lifetime.
+    ///
+    /// ```
+    /// use tanzanite::{ContainerLifetime, ResourceBuilder};
+    ///
+    /// let app = ResourceBuilder::new();
+    /// app.add_container("cache", "redis:7")
+    ///     .volume("redis-data", "/data")
+    ///     .lifetime(ContainerLifetime::Persistent)
+    ///     .entrypoint("redis-server")
+    ///     .args(["--appendonly", "yes"]);
+    /// app.validate()?;
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn volume(self, name: impl Into<String>, target: impl Into<String>) -> Self {
+        self.mount(MountSource::Volume(name.into()), target.into(), false)
+    }
+
+    /// Mount a named volume read-only inside the container.
+    pub fn volume_read_only(self, name: impl Into<String>, target: impl Into<String>) -> Self {
+        self.mount(MountSource::Volume(name.into()), target.into(), true)
+    }
+
+    /// Mount a host file or directory at an absolute path inside the container.
+    /// Writes from the container affect the host. Use [`Self::bind_mount_read_only`]
+    /// for configuration files that only need to be read.
+    pub fn bind_mount(self, source: impl Into<PathBuf>, target: impl Into<String>) -> Self {
+        self.mount(MountSource::Bind(source.into()), target.into(), false)
+    }
+
+    /// Bind a host file or directory read-only inside the container.
+    pub fn bind_mount_read_only(
+        self,
+        source: impl Into<PathBuf>,
+        target: impl Into<String>,
+    ) -> Self {
+        self.mount(MountSource::Bind(source.into()), target.into(), true)
+    }
+
+    /// Set the container lifetime. The default is [`ContainerLifetime::Session`].
+    pub fn lifetime(self, lifetime: ContainerLifetime) -> Self {
+        self.configure(|options| options.lifetime = lifetime)
+    }
+
+    /// Override the image's entrypoint with a single executable.
+    /// Pass its arguments separately using [`Self::arg`] and [`Self::args`].
+    pub fn entrypoint(self, executable: impl Into<String>) -> Self {
+        let executable = executable.into();
+        self.configure(|options| options.entrypoint = Some(executable))
+    }
+}
+
 impl<K> Resource<'_, K> {
     // Convert arguments before acquiring the lock. A reference to another
     // resource can read the very same draft while resolving its name.
     fn update(self, apply: impl FnOnce(&mut ResourceSpec)) -> Self {
         apply(&mut self.builder.draft().model.resources[self.id.0]);
         self
+    }
+
+    /// Append one literal argument. See [`Self::args`] to append several.
+    pub fn arg(self, value: impl Into<String>) -> Self {
+        self.args([value])
+    }
+
+    /// Append arguments in order without shell splitting. For a container,
+    /// supplying arguments overrides the image's default command (`CMD`).
+    pub fn args(self, values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let values: Vec<_> = values.into_iter().map(Into::into).collect();
+        self.update(|spec| {
+            let args = match &mut spec.kind {
+                ResourceKindSpec::Process { args, .. } => args,
+                ResourceKindSpec::Container { options, .. } => &mut options.args,
+            };
+            args.extend(values);
+        })
     }
 
     /// Publish a named TCP endpoint. Pass a fixed target port for a container
@@ -545,8 +628,9 @@ fn validate(model: &AppModel) -> Result<()> {
             );
         }
         match &resource.kind {
-            ResourceKindSpec::Container { image } => {
-                ensure!(!image.trim().is_empty(), "empty image for '{name}'")
+            ResourceKindSpec::Container { image, options } => {
+                ensure!(!image.trim().is_empty(), "empty image for '{name}'");
+                options.validate(name)?;
             }
             ResourceKindSpec::Process { program, .. } => ensure!(
                 !program.as_os_str().is_empty(),
