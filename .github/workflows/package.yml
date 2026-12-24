@@ -262,9 +262,7 @@ jobs:
           test "$commit" = "$GITHUB_SHA"
       - name: Check for previously published crates on retries
         id: pending
-        run: |
-          packages=$(python3 scripts/pending_crates.py)
-          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+        run: python3 scripts/pending_crates.py --github-output "$GITHUB_OUTPUT"
       - name: Authenticate with crates.io
         if: steps.pending.outputs.packages != ''
         id: auth
@@ -278,6 +276,14 @@ jobs:
           read -ra packages <<< "$PACKAGES"
           # The read-only dry run already built the crates. Keep build scripts away from the token.
           cargo publish --locked --no-verify --registry crates-io "${packages[@]/#/--package=}"
+      - name: Verify every published crate, including first publications
+        env:
+          INITIAL: ${{ steps.pending.outputs.initial }}
+        run: |
+          if [[ -n "$INITIAL" ]]; then
+            echo "::notice::Publish these new crates from $GITHUB_SHA using Cargo before the release can finish: $INITIAL"
+          fi
+          python3 scripts/pending_crates.py --verify-timeout 900
 
   release:
     name: Publish GitHub Release

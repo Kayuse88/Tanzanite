@@ -558,7 +558,11 @@ git tag -a v0.4.0 -m "Tanzanite v0.4.0"
 git push origin refs/tags/v0.4.0
 ```
 
-After all archives and checksums pass verification, Cargo publishes the crates in dependency order. The final job creates a GitHub Release with generated notes and all 14 files. If an upload fails, use **Re-run failed jobs** on the original run. The crates.io job skips versions with identical checksums and stops on a yanked version or a checksum mismatch. Keep the original tag in place.
+After all archives and checksums pass verification, the workflow publishes registered crates in dependency order. The final job creates a GitHub Release with generated notes and all 14 files only after every workspace crate is present on crates.io and matches the packaged checksum.
+
+When a release adds new crates, the **Publish to crates.io** job lists the unregistered names and waits up to 15 minutes after publishing their existing dependencies. For the [first publication](https://crates.io/docs/trusted-publishing), use an authenticated Cargo client from a clean checkout of the exact tagged commit with the workflow's Rust version. Run `cargo publish --locked --registry crates-io -p <new-crate>` for each listed crate in dependency order. Keep the local credential out of repository secrets and configure Trusted Publishing for subsequent versions.
+
+If an upload fails or first registration takes longer, use **Re-run failed jobs** on the original run. The crates.io job skips versions with identical checksums and stops on a yanked version or a checksum mismatch. Keep the original tag in place.
 
 ## Development settings and tests
 
