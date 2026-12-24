@@ -4,7 +4,7 @@
 use std::{env, process::Stdio, time::Duration};
 
 use anyhow::{bail, ensure, Context, Result};
-use tanzanite_host::Host;
+use tanzanite_host::{expr, Host};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -18,6 +18,9 @@ const ROLE: &str = "TANZANITE_DISCOVERY_TEST_ROLE";
 
 async fn run_host() -> Result<()> {
     let host = Host::new();
+    let user = host.add_parameter("db-user");
+    let password = host.add_secret("db-password").from_env("TEST_DB_PASSWORD");
+    let external = host.add_connection_string("external");
     let cache = host
         .add_container("cache", "redis:7")
         .endpoint("redis", 6379)
@@ -34,6 +37,11 @@ async fn run_host() -> Result<()> {
         .env("DISCOVERY_CONSUMER", env::var("TANZANITE_RUN_ID")?)
         .reference("cache")
         .reference(&server)
+        .reference(external)
+        .env(
+            "CONFIG",
+            expr!(user, ":", password, "@", cache.address(), "|", server.url()),
+        )
         .env("CACHE_HOST", cache.host())
         .env("CACHE_PORT", cache.port())
         .env("SERVER_ADDR", server.address())
@@ -103,7 +111,7 @@ async fn verify(id: &str) -> Result<()> {
                     "exec",
                     container,
                     "sh",
-                    "-euxc",
+                    "-euc",
                     r#"
                     test "$CACHE_HOST:$CACHE_PORT" = cache.dev.internal:6379
                     test "$services__cache__redis__0" = "tcp://$CACHE_HOST:$CACHE_PORT"
@@ -111,6 +119,8 @@ async fn verify(id: &str) -> Result<()> {
                     test "$SERVER_ADDR" = "$SERVER_HOST:$SERVER_PORT"
                     test "$SERVER_URL" = "tcp://$SERVER_ADDR"
                     test "$services__server__redis__0" = "$SERVER_URL"
+                    test "$CONFIG" = "alice:test password@$CACHE_HOST:$CACHE_PORT|$SERVER_URL"
+                    test "$ConnectionStrings__external" = "test://external-store/fixture"
                     test "$(redis-cli -h "$CACHE_HOST" -p "$CACHE_PORT" PING)" = PONG
                     test "$(redis-cli -h "$SERVER_HOST" -p "$SERVER_PORT" PING)" = HOST-PONG
                 "#,
@@ -144,6 +154,12 @@ async fn container_resolves_container_and_host_endpoints() -> Result<()> {
         .env("TANZANITE_DASHBOARD", "0")
         .env("TANZANITE_DCP_AUTO_INSTALL", "0")
         .env("TANZANITE_CLI_PARENT", "1")
+        .env("TANZANITE_PARAMETER_DB_USER", "alice")
+        .env("TEST_DB_PASSWORD", "test password")
+        .env(
+            "TANZANITE_CONNECTION_STRING_EXTERNAL",
+            "test://external-store/fixture",
+        )
         .stdin(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;

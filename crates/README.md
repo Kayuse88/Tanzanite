@@ -74,6 +74,27 @@ host.add_process("web", "./web")
 
 The Host sets `services__api__http__0` on `web`. Rust clients can use `tanzanite::discovery::service_url("api", "http")?` to read the URL. See [service discovery and references](https://github.com/Kayuse88/Tanzanite#service-discovery-and-references) for connection strings, aliases and container networking.
 
+## Parameters and secrets
+
+```rust
+use tanzanite_host::expr;
+
+let user = host.add_parameter("db-user").default("app");
+let password = host.add_secret("db-password").from_env("DB_PASSWORD");
+let db = host.add_container("db", "postgres:17")
+    .env("POSTGRES_USER", user)
+    .env("POSTGRES_PASSWORD", password)
+    .endpoint("sql", 5432);
+let sql = db.get_endpoint("sql");
+db.connection_string(expr!(
+    "Host=", sql.host(), ";Port=", sql.port(),
+    ";Username=", user, ";Password=", password,
+));
+host.add_process("worker", "./worker").reference(db);
+```
+
+Supply `DB_PASSWORD` to the Host. It resolves inputs at startup and builds `ConnectionStrings__db` for the worker's network. Expressions join values literally. Use `host.add_connection_string("orders")` for an existing database or `host.add_secret("key").generate()` for a per-run secret. See [parameters, secrets and reference expressions](https://github.com/Kayuse88/Tanzanite#parameters-secrets-and-reference-expressions) for lookup rules and masking limits.
+
 ## Wait for services and tasks
 
 The Host checks service health during startup and throughout the session. In this example the migration receives the database address and waits for its TCP check. Only a successful migration allows the API to start. The API exposes its own HTTP check.

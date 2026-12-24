@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::dcp::{network, DcpClient};
 use crate::observe::Observation;
+use crate::parameters::Parameters;
 
 #[derive(Default)]
 pub(crate) struct Discovery {
@@ -34,7 +35,7 @@ impl Discovery {
             if !matches!(consumer.kind, ResourceKindSpec::Container { .. }) {
                 continue;
             }
-            for ep in consumer.env.values().filter_map(EnvValue::endpoint) {
+            for ep in consumer.env.values().flat_map(EnvValue::endpoints) {
                 self.members.insert(consumer.name.clone());
                 match provider(model, ep).kind {
                     ResourceKindSpec::Container { .. } => {
@@ -77,47 +78,64 @@ impl Discovery {
         spec: &ResourceSpec,
         model: &AppModel,
         observed: &Observation,
+        parameters: &Parameters,
     ) -> Result<Vec<(String, String)>> {
         let mut env = Vec::with_capacity(spec.env.len());
         for (key, value) in &spec.env {
-            let resolved = match value {
-                EnvValue::Literal(text) => text.clone(),
-                _ => {
-                    let ep = value.endpoint().expect("endpoint value");
-                    let target = provider(model, ep);
-                    let endpoint = target
-                        .endpoints
-                        .iter()
-                        .find(|e| e.name == ep.endpoint)
-                        .expect("validated endpoint reference");
-                    let service = service_name(&ep.resource, &ep.endpoint);
-                    let (host, port) = match (&spec.kind, &target.kind) {
-                        (ResourceKindSpec::Process { .. }, _) => loop {
-                            if let Some(addr) = observed.front(&service)? {
-                                break (addr.ip().to_string(), addr.port());
-                            }
-                            observed.change_or_tick().await;
-                        },
-                        (_, ResourceKindSpec::Container { .. }) => {
-                            let EndpointTarget::Fixed(port) = endpoint.target else {
-                                anyhow::bail!("container endpoint '{service}' has no target port");
-                            };
-                            (network::alias(&target.name), port)
-                        }
-                        (_, ResourceKindSpec::Process { .. }) => {
-                            let port = self
-                                .tunnels
-                                .get(&service)
-                                .with_context(|| format!("missing DCP tunnel for '{service}'"))?;
-                            (network::HOST_ALIAS.to_owned(), *port)
-                        }
-                    };
-                    format_endpoint(value, endpoint.scheme(), host, port)
+            let mut resolved = String::new();
+            for part in value.parts() {
+                match part {
+                    EnvValue::Literal(text) => resolved.push_str(text),
+                    EnvValue::Parameter(name) => resolved.push_str(parameters.get(name)?),
+                    _ => {
+                        let ep = part.endpoint().context("invalid expression part")?;
+                        let address = self.endpoint(spec, model, observed, ep, part).await?;
+                        resolved.push_str(&address);
+                    }
                 }
-            };
+            }
             env.push((key.clone(), resolved));
         }
         Ok(env)
+    }
+
+    async fn endpoint(
+        &self,
+        spec: &ResourceSpec,
+        model: &AppModel,
+        observed: &Observation,
+        ep: &EndpointRef,
+        part: &EnvValue,
+    ) -> Result<String> {
+        let target = provider(model, ep);
+        let endpoint = target
+            .endpoints
+            .iter()
+            .find(|e| e.name == ep.endpoint)
+            .expect("validated endpoint reference");
+        let service = service_name(&ep.resource, &ep.endpoint);
+        let (host, port) = match (&spec.kind, &target.kind) {
+            (ResourceKindSpec::Process { .. }, _) => loop {
+                if let Some(addr) = observed.front(&service)? {
+                    break (addr.ip().to_string(), addr.port());
+                }
+                observed.change_or_tick().await;
+            },
+            (_, ResourceKindSpec::Container { .. }) => {
+                let EndpointTarget::Fixed(port) = endpoint.target else {
+                    anyhow::bail!("container endpoint '{service}' has no target port");
+                };
+                (network::alias(&target.name), port)
+            }
+            (_, ResourceKindSpec::Process { .. }) => {
+                let port = self
+                    .tunnels
+                    .get(&service)
+                    .with_context(|| format!("missing DCP tunnel for '{service}'"))?;
+                (network::HOST_ALIAS.to_owned(), *port)
+            }
+        };
+        Ok(format_endpoint(part, endpoint.scheme(), host, port))
     }
 }
 
@@ -167,7 +185,7 @@ mod tests {
         let mut web = model.resources[1].clone();
         web.env.extend(model.reference_env(&web).unwrap());
         let env: BTreeMap<_, _> = Discovery::default()
-            .environment(&web, model, &Observation::default())
+            .environment(&web, model, &Observation::default(), &Parameters::default())
             .await
             .unwrap()
             .into_iter()
@@ -212,7 +230,12 @@ mod tests {
             ..Default::default()
         };
         let env: BTreeMap<_, _> = discovery
-            .environment(&client, model, &Observation::default())
+            .environment(
+                &client,
+                model,
+                &Observation::default(),
+                &Parameters::default(),
+            )
             .await
             .unwrap()
             .into_iter()

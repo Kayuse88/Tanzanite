@@ -24,20 +24,26 @@ pub mod cache;
 pub mod cargo;
 mod container;
 pub mod discovery;
+mod expression;
 mod health;
+mod parameter;
 mod reference;
 mod session;
 pub use builder::{
     service_name, Container, Process, ProcessPreparation, Resource, ResourceBuilder,
 };
 pub use container::{ContainerLifetime, ContainerMount, ContainerOptions, MountSource};
+pub use expression::ReferenceExpression;
 pub use health::{HealthCheck, HealthCheckContext, HealthReport, HealthStatus};
+pub use parameter::{Parameter, ParameterKind, ParameterSpec};
 pub use reference::ServiceReference;
 pub use session::{host_path, runtime_dir, sessions_dir};
 
 #[derive(Clone, Debug, Default)]
 pub struct AppModel {
     pub resources: Vec<ResourceSpec>,
+    /// Inputs resolved by the Host once per run, before any workloads launch.
+    pub parameters: Vec<ParameterSpec>,
 }
 
 impl AppModel {
@@ -46,8 +52,17 @@ impl AppModel {
     pub fn is_pre_start_task(&self, task: &ResourceSpec) -> bool {
         task.lifecycle == ResourceLifecycle::StartupTask
             && task.wait_dependencies().next().is_none()
-            && task.references.is_empty()
-            && task.env.values().all(|v| matches!(v, EnvValue::Literal(_)))
+            && task.references.iter().all(|reference| {
+                self.parameters.iter().any(|p| {
+                    p.kind == ParameterKind::ConnectionString && p.name == reference.resource
+                })
+            })
+            && task
+                .env
+                .values()
+                .flat_map(EnvValue::endpoints)
+                .next()
+                .is_none()
             && !self.resources.iter().any(|r| {
                 r.wait_for_completion
                     .iter()
@@ -226,6 +241,9 @@ impl From<&EndpointRef> for ResourceRef {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EnvValue {
     Literal(String),
+    /// The name of a declared input. Its runtime value stays outside the model.
+    Parameter(String),
+    Expression(ReferenceExpression),
     Address(EndpointRef),
     Url(EndpointRef),
     Host(EndpointRef),
@@ -233,12 +251,26 @@ pub enum EnvValue {
 }
 
 impl EnvValue {
-    /// The endpoint needed to resolve this value, if any.
+    /// The endpoint of a direct projection. Use [`Self::endpoints`] for expressions.
     pub fn endpoint(&self) -> Option<&EndpointRef> {
         match self {
-            Self::Literal(_) => None,
+            Self::Literal(_) | Self::Parameter(_) | Self::Expression(_) => None,
             Self::Address(e) | Self::Url(e) | Self::Host(e) | Self::Port(e) => Some(e),
         }
+    }
+
+    /// Iterate the literal, parameter and endpoint parts in declaration order.
+    pub fn parts(&self) -> impl Iterator<Item = &Self> {
+        match self {
+            Self::Expression(expression) => expression.parts(),
+            value => std::slice::from_ref(value),
+        }
+        .iter()
+    }
+
+    /// All referenced endpoints, including those within an expression.
+    pub fn endpoints(&self) -> impl Iterator<Item = &EndpointRef> {
+        self.parts().filter_map(Self::endpoint)
     }
 }
 

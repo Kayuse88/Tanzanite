@@ -4,6 +4,7 @@ use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use opentelemetry_proto::tonic::{
     collector::{
         logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
@@ -19,7 +20,7 @@ use prost::Message;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
-use super::{Record, Signal};
+use super::{Record, Redactor, Signal};
 
 const MAX_RECORDS: usize = 16_000;
 
@@ -57,6 +58,7 @@ pub(super) fn decode(
     signal: Signal,
     binary: bool,
     bytes: &[u8],
+    mask: &Redactor,
 ) -> Result<Vec<Record>, StatusCode> {
     let mut out = Vec::new();
     match signal {
@@ -64,9 +66,9 @@ pub(super) fn decode(
             let batch: ExportLogsServiceRequest =
                 request(binary, bytes, &["resourceLogs", "scopeLogs", "logRecords"])?;
             for group in batch.resource_logs {
-                let service = service_name(group.resource);
+                let service = service_name(group.resource, mask);
                 for row in group.scope_logs.into_iter().flat_map(|s| s.log_records) {
-                    push(&mut out, log(&service, row))?;
+                    push(&mut out, log(&service, row, mask))?;
                 }
             }
         }
@@ -74,9 +76,9 @@ pub(super) fn decode(
             let batch: ExportTraceServiceRequest =
                 request(binary, bytes, &["resourceSpans", "scopeSpans", "spans"])?;
             for group in batch.resource_spans {
-                let service = service_name(group.resource);
+                let service = service_name(group.resource, mask);
                 for row in group.scope_spans.into_iter().flat_map(|s| s.spans) {
-                    push(&mut out, span(&service, row)?)?;
+                    push(&mut out, span(&service, row, mask)?)?;
                 }
             }
         }
@@ -87,9 +89,9 @@ pub(super) fn decode(
                 &["resourceMetrics", "scopeMetrics", "metrics"],
             )?;
             for group in batch.resource_metrics {
-                let service = service_name(group.resource);
+                let service = service_name(group.resource, mask);
                 for row in group.scope_metrics.into_iter().flat_map(|s| s.metrics) {
-                    metrics(&service, row, &mut out)?;
+                    metrics(&service, row, &mut out, mask)?;
                 }
             }
         }
@@ -113,44 +115,51 @@ fn text(value: &str, limit: usize) -> &str {
     &value[..end]
 }
 
-fn unpack(value: Option<&AnyValue>, depth: usize) -> Value {
+// Mask before escaping, encoding or truncating. A cut-off value could
+// otherwise leave a prefix of the secret in the retained dashboard history.
+fn unpack(value: Option<&AnyValue>, depth: usize, mask: &Redactor) -> Value {
     if depth > 12 {
         return Value::Null;
     }
     match value.and_then(|v| v.value.as_ref()) {
-        Some(Any::StringValue(s)) => json!(s),
+        Some(Any::StringValue(s)) => Value::String(mask.redact(s)),
         Some(Any::BoolValue(b)) => json!(b),
         Some(Any::DoubleValue(n)) => json!(n),
         Some(Any::IntValue(n)) => json!(n),
-        Some(Any::BytesValue(_)) => json!(value)["bytesValue"].take(),
+        Some(Any::BytesValue(bytes)) => Value::String(STANDARD.encode(mask.redact_bytes(bytes))),
         Some(Any::ArrayValue(a)) => a
             .values
             .iter()
-            .map(|v| unpack(Some(v), depth + 1))
+            .map(|v| unpack(Some(v), depth + 1, mask))
             .collect(),
         Some(Any::KvlistValue(kv)) => Value::Object(
             kv.values
                 .iter()
-                .map(|a| (a.key.clone(), unpack(a.value.as_ref(), depth + 1)))
+                .map(|a| {
+                    (
+                        mask.redact(&a.key),
+                        unpack(a.value.as_ref(), depth + 1, mask),
+                    )
+                })
                 .collect(),
         ),
         _ => Value::Null,
     }
 }
 
-fn display(value: Option<&AnyValue>) -> String {
-    match unpack(value, 0) {
+fn display(value: Option<&AnyValue>, mask: &Redactor) -> String {
+    match unpack(value, 0, mask) {
         Value::Null => String::new(),
         Value::String(s) => s,
-        other => other.to_string(),
+        other => mask.redact(&other.to_string()),
     }
 }
 
-fn service_name(resource: Option<Resource>) -> String {
+fn service_name(resource: Option<Resource>, mask: &Redactor) -> String {
     let name = resource
         .and_then(|r| r.attributes.into_iter().find(|a| a.key == "service.name"))
         .and_then(|a| a.value);
-    let name = display(name.as_ref());
+    let name = display(name.as_ref(), mask);
     if name.is_empty() {
         "unknown_service".into()
     } else {
@@ -158,15 +167,16 @@ fn service_name(resource: Option<Resource>) -> String {
     }
 }
 
-fn attributes(items: &[KeyValue]) -> Map<String, Value> {
+fn attributes(items: &[KeyValue], mask: &Redactor) -> Map<String, Value> {
     let mut attrs = Map::new();
     let mut remaining = 4096usize;
     for item in items.iter().take(64) {
-        let key = text(&item.key, 256);
+        let key = mask.redact(&item.key);
+        let key = text(&key, 256);
         if key.len() >= remaining {
             break;
         }
-        let value = display(item.value.as_ref());
+        let value = display(item.value.as_ref(), mask);
         let value = text(&value, remaining - key.len());
         attrs.insert(key.into(), json!(value));
         remaining -= key.len() + value.len();
@@ -195,13 +205,13 @@ fn milliseconds(nanos: u64) -> f64 {
     nanos as f64 / 1e6
 }
 
-fn log(service: &str, row: LogRecord) -> Record {
+fn log(service: &str, row: LogRecord, mask: &Redactor) -> Record {
     let time = milliseconds(if row.time_unix_nano == 0 {
         row.observed_time_unix_nano
     } else {
         row.time_unix_nano
     });
-    let label = text(&row.severity_text, 32).to_ascii_uppercase();
+    let label = text(&mask.redact(&row.severity_text), 32).to_ascii_uppercase();
     let severity = match row.severity_number {
         1..=4 => "TRACE",
         5..=8 => "DEBUG",
@@ -216,11 +226,15 @@ fn log(service: &str, row: LogRecord) -> Record {
             other => other,
         },
     };
-    let body = display(row.body.as_ref());
+    let body = display(row.body.as_ref(), mask);
+    let message = if body.is_empty() {
+        text(&mask.redact(&row.event_name), 256).to_owned()
+    } else {
+        text(&body, 8192).to_owned()
+    };
     let mut value = json!({
         "service": service, "time": time, "severity": severity,
-        "message": if body.is_empty() { text(&row.event_name, 256) } else { text(&body, 8192) },
-        "attributes": attributes(&row.attributes)
+        "message": message, "attributes": attributes(&row.attributes, mask)
     });
     if let Some(trace) = id(&row.trace_id, 16) {
         value["traceId"] = trace.into();
@@ -231,7 +245,7 @@ fn log(service: &str, row: LogRecord) -> Record {
     Record { time, value }
 }
 
-fn span(service: &str, row: Span) -> Result<Record, StatusCode> {
+fn span(service: &str, row: Span, mask: &Redactor) -> Result<Record, StatusCode> {
     let trace = id(&row.trace_id, 16).ok_or(StatusCode::BAD_REQUEST)?;
     let span = id(&row.span_id, 8).ok_or(StatusCode::BAD_REQUEST)?;
     let time = milliseconds(row.start_time_unix_nano);
@@ -243,16 +257,17 @@ fn span(service: &str, row: Span) -> Result<Record, StatusCode> {
             .saturating_sub(row.start_time_unix_nano)
     };
     let status = row.status.unwrap_or_default();
-    let mut attrs = attributes(&row.attributes);
+    let mut attrs = attributes(&row.attributes, mask);
     if !status.message.is_empty() {
         attrs.insert(
             "otel.status_description".into(),
-            text(&status.message, 1024).into(),
+            text(&mask.redact(&status.message), 1024).into(),
         );
     }
+    let name = mask.redact(&row.name);
     let mut value = json!({
         "service": service, "traceId": trace, "spanId": span, "start": time,
-        "name": if row.name.is_empty() { "Unnamed span" } else { text(&row.name, 512) },
+        "name": if name.is_empty() { "Unnamed span" } else { text(&name, 512) },
         "duration": duration as f64 / 1e6, "error": status.code() == SpanStatus::Error,
         "attributes": attrs
     });
@@ -262,16 +277,23 @@ fn span(service: &str, row: Span) -> Result<Record, StatusCode> {
     Ok(Record { time, value })
 }
 
-fn metrics(service: &str, metric: Metric, out: &mut Vec<Record>) -> Result<(), StatusCode> {
-    let name = text(&metric.name, 256);
-    let unit = text(&metric.unit, 64);
+fn metrics(
+    service: &str,
+    metric: Metric,
+    out: &mut Vec<Record>,
+    mask: &Redactor,
+) -> Result<(), StatusCode> {
+    let name = mask.redact(&metric.name);
+    let name = text(&name, 256);
+    let unit = mask.redact(&metric.unit);
+    let unit = text(&unit, 64);
     let mut point = |time: f64, attrs: &[KeyValue], name: &str, unit: &str, value: f64| {
         if !value.is_finite() {
             return Ok(());
         }
         let value = json!({
             "service": service, "time": time, "name": name, "unit": unit,
-            "value": value, "attributes": attributes(attrs)
+            "value": value, "attributes": attributes(attrs, mask)
         });
         push(out, Record { time, value })
     };

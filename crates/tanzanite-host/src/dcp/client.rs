@@ -9,6 +9,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tanzanite::{EndpointTarget, ResourceStatus};
 
+use crate::redaction::Redactor;
+
 const API: &str = "usvc-dev.developer.microsoft.com/v1";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -90,9 +92,10 @@ struct User {
 pub struct DcpClient {
     http: Client,
     base: Url,
+    redactor: Redactor,
 }
 impl DcpClient {
-    pub(crate) fn from_config(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn from_config(bytes: &[u8], redactor: Redactor) -> Result<Self> {
         let config: Kubeconfig = serde_yaml::from_slice(bytes).context("read DCP kubeconfig")?;
         let context = config
             .contexts
@@ -138,7 +141,11 @@ impl DcpClient {
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(3))
             .build()?;
-        Ok(Self { http, base })
+        Ok(Self {
+            http,
+            base,
+            redactor,
+        })
     }
 
     fn url(&self, kind: Kind, name: Option<&str>, subresource: Option<&str>) -> Url {
@@ -160,7 +167,7 @@ impl DcpClient {
         url
     }
 
-    async fn send(request: RequestBuilder) -> Result<Response> {
+    async fn send(&self, request: RequestBuilder) -> Result<Response> {
         let response = request.send().await.context("send DCP API request")?;
         if !response.status().is_success() {
             let status = response.status();
@@ -173,10 +180,10 @@ impl DcpClient {
             let detail: String = serde_json::from_str::<Value>(&text)
                 .ok()
                 .and_then(|v| v["message"].as_str().map(String::from))
-                .unwrap_or(text)
-                .chars()
-                .take(1024)
-                .collect();
+                .unwrap_or(text);
+            // DCP can include submitted environment values in error details.
+            // Mask before truncating to avoid leaking the start of a secret.
+            let detail: String = self.redactor.redact(&detail).chars().take(1024).collect();
             bail!("DCP {path} returned {status}: {detail}");
         }
         Ok(response)
@@ -193,12 +200,13 @@ impl DcpClient {
             items: Vec<Value>,
             metadata: Meta,
         }
-        let response = Self::send(
-            self.http
-                .get(self.url(kind, None, None))
-                .timeout(REQUEST_TIMEOUT),
-        )
-        .await?;
+        let response = self
+            .send(
+                self.http
+                    .get(self.url(kind, None, None))
+                    .timeout(REQUEST_TIMEOUT),
+            )
+            .await?;
         let list: List = response.json().await.context("decode DCP resource list")?;
         Ok((list.items, list.metadata.version))
     }
@@ -227,7 +235,7 @@ impl DcpClient {
             ("resourceVersion", resource_version),
             ("timeoutSeconds", "300"),
         ]);
-        tokio::time::timeout(REQUEST_TIMEOUT, Self::send(req))
+        tokio::time::timeout(REQUEST_TIMEOUT, self.send(req))
             .await
             .context("opening DCP watch")?
     }
@@ -246,7 +254,7 @@ impl DcpClient {
                 ("source", source),
                 ("follow", if follow { "true" } else { "false" }),
             ]);
-        tokio::time::timeout(REQUEST_TIMEOUT, Self::send(req))
+        tokio::time::timeout(REQUEST_TIMEOUT, self.send(req))
             .await
             .context("opening DCP log stream")?
     }
@@ -267,7 +275,7 @@ impl DcpClient {
             json!({"apiVersion": API, "kind":kind.singular(),"metadata":metadata,"spec":spec});
         // A lost POST response is ambiguous. Let the caller observe the outcome
         // instead of retrying a create that could duplicate a workload.
-        Self::send(
+        self.send(
             self.http
                 .post(self.url(kind, None, None))
                 .timeout(REQUEST_TIMEOUT)
@@ -280,7 +288,7 @@ impl DcpClient {
 
     pub(crate) async fn stop_workload(&self, kind: Kind, name: &str) -> Result<()> {
         // Leave the workload registered so its last console output stays readable.
-        Self::send(
+        self.send(
             self.http
                 .patch(self.url(kind, Some(name), None))
                 .timeout(REQUEST_TIMEOUT)
@@ -391,7 +399,7 @@ impl DcpClient {
                 .json(&json!({"status":status,"shutdownResourceCleanup":"Full"})),
             None => self.http.get(url),
         };
-        let response = Self::send(request.timeout(REQUEST_TIMEOUT)).await?;
+        let response = self.send(request.timeout(REQUEST_TIMEOUT)).await?;
         if response.status() == StatusCode::NO_CONTENT {
             // Repeating a transition already in progress returns no document.
             return Ok(json!({"status": new_status}));

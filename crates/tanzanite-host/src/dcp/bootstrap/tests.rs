@@ -112,7 +112,13 @@ fn rejects_wrong_build_and_unsafe_members_before_extracting() {
 #[tokio::test]
 async fn cancellation_precedes_provisioning() {
     let temp = tempfile::tempdir().unwrap();
-    let result = DcpSession::start_cancelable(&temp.path().join("dcp"), false, async {}).await;
+    let result = DcpSession::start_cancelable(
+        &temp.path().join("dcp"),
+        false,
+        &Default::default(),
+        async {},
+    )
+    .await;
     assert!(result.err().unwrap().is::<DcpStartCancelled>());
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
 }

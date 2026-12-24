@@ -69,7 +69,7 @@ async fn json_and_gzipped_protobuf_correlate_spans_and_structured_logs() {
         "name":"jobs", "sum":{"dataPoints":[{"asInt":"9", "timeUnixNano":1000000}]}
     }]}]}]});
     for binary in [false, true] {
-        let app = router();
+        let app = router(Redactor::default());
         for (signal, body) in [
             ("logs", &events),
             ("traces", &traces),
@@ -128,7 +128,7 @@ async fn json_and_gzipped_protobuf_correlate_spans_and_structured_logs() {
 
 #[tokio::test]
 async fn metrics_are_sorted_and_filtered_and_report_distributions() {
-    let app = router();
+    let app = router(Redactor::default());
     let mut metrics = vec![
         json!({"name":"cpu","gauge":{"dataPoints":[
             {"timeUnixNano":"3000000","asDouble":0}, {"asDouble":99,"flags":1}
@@ -165,7 +165,7 @@ async fn metrics_are_sorted_and_filtered_and_report_distributions() {
 
 #[tokio::test]
 async fn histories_are_bounded_atomic_and_private_to_each_router() {
-    let app = router();
+    let app = router(Redactor::default());
     let rows: Vec<_> = (1..=2001u64)
         .map(|i| json!({"timeUnixNano": i * 1_000_000}))
         .collect();
@@ -195,12 +195,15 @@ async fn histories_are_bounded_atomic_and_private_to_each_router() {
             .len(),
         1
     );
-    assert_eq!(read(&router(), "").await["logs"], json!([]));
+    assert_eq!(
+        read(&router(Redactor::default()), "").await["logs"],
+        json!([])
+    );
 }
 
 #[tokio::test]
 async fn rejects_oversized_batches_and_unknown_media_types() {
-    let app = router();
+    let app = router(Redactor::default());
     let huge = vec![0; MAX_BYTES + 1];
     for (encoding, bytes) in [("gzip", gzip(&huge)), ("identity", huge)] {
         let response = post_batch(&app, "logs", PROTOBUF, encoding, bytes).await;
@@ -214,4 +217,56 @@ async fn rejects_oversized_batches_and_unknown_media_types() {
     let response = post_batch(&app, "logs", JSON, "identity", rows).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(read(&app, "").await["logs"], json!([]));
+}
+
+#[tokio::test]
+async fn masks_value_fields_before_projection_and_preserves_trace_links() {
+    let app = router(Redactor::new(
+        ["checkout", "sensitive", "a\"b", "abcd"].map(str::to_owned),
+    ));
+    let events = logs(json!([
+        {
+            "timeUnixNano": "1000000",
+            "body": { "kvlistValue": {"values":[{"key":"sensitive", "value":{"stringValue":"a\"b"}}]}},
+            "attributes":[{"key":"sensitive-id","value":{"stringValue":"prefix-sensitive"}}]
+        },
+        {"timeUnixNano":"2000000", "body":{"stringValue":format!("{}sensitive", "x".repeat(8190))}},
+        {"timeUnixNano":"3000000", "eventName":"sensitive", "severityText":"sensitive"},
+        {"timeUnixNano":"4000000", "body":{"bytesValue":"c2Vuc2l0aXZl"}}
+    ]));
+    let traces = json!({"resourceSpans":[{"scopeSpans":[{"spans":[{
+        "name":"GET /sensitive", "traceId":TRACE, "spanId":SPAN,
+        "status":{"message":"sensitive"}
+    }]}]}]});
+    let metrics = json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":[{
+        "name":"sensitive", "unit":"sensitive", "sum":{"dataPoints":[{"asInt":"9"}]}
+    }]}]}]});
+    for (signal, batch) in [("logs", events), ("traces", traces), ("metrics", metrics)] {
+        let response = post_batch(
+            &app,
+            signal,
+            JSON,
+            "identity",
+            batch.to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let data = read(&app, "").await;
+    let log = &data["logs"][0];
+    assert_eq!(log["service"], "***");
+    assert_eq!(log["message"], r#"{"***":"***"}"#);
+    assert_eq!(log["attributes"]["***-id"], "prefix-***");
+    assert!(data["logs"][1]["message"].as_str().unwrap().ends_with("**"));
+    assert_eq!(data["logs"][2]["message"], "***");
+    assert_eq!(data["logs"][2]["severity"], "***");
+    assert_eq!(data["logs"][3]["message"], "Kioq"); // base64 of "***"
+    let span = &data["spans"][0];
+    assert_eq!(span["name"], "GET /***");
+    assert_eq!(span["traceId"], TRACE);
+    assert_eq!(span["spanId"], SPAN);
+    assert_eq!(span["attributes"]["otel.status_description"], "***");
+    assert_eq!(data["metrics"][0]["name"], "***");
+    assert_eq!(data["metrics"][0]["unit"], "***");
+    assert_eq!(data["metrics"][0]["value"], 9.0);
 }

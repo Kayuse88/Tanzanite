@@ -4,8 +4,9 @@ use std::{env, fs, path::Path, process::Stdio, time::Duration};
 use anyhow::{ensure, Context, Result};
 use axum::{routing::get, Router};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tanzanite::SessionDescriptor;
-use tanzanite_host::{Host, Process, Resource};
+use tanzanite_host::{expr, Host, Process, Resource};
 use tokio::{
     net::TcpListener,
     process::Command,
@@ -15,6 +16,8 @@ use uuid::Uuid;
 
 const TEST: &str = "discovered_urls_survive_producer_restart";
 const ROLE: &str = "TANZANITE_DISCOVERY_TEST_ROLE";
+const PASSWORD: &str = "test {{literal}} password";
+const EXTERNAL: &str = "test://external-store/fixture";
 
 fn process<'a>(host: &'a Host, name: &str) -> Result<Resource<'a, Process>> {
     Ok(host
@@ -27,12 +30,23 @@ fn process<'a>(host: &'a Host, name: &str) -> Result<Resource<'a, Process>> {
 
 async fn run_host() -> Result<()> {
     let host = Host::new();
+    let user = host.add_parameter("db-user").default("alice");
+    let password = host.add_secret("db-password").from_env("TEST_DB_PASSWORD");
+    let key = host.add_secret("generated-key").generate();
+    let external = host
+        .add_connection_string("external")
+        .from_env("TEST_CONNECTION");
     // Discovery needs the DCP addresses but must not wait for the provider to start.
     let configure = process(&host, "configure")?
+        .env("SESSION_KEY", key)
         .env("services__backend__http__0", "explicit")
         .reference_as("catalog-api", "backend")
         .run_to_completion();
     let api = process(&host, "catalog-api")?
+        .arg("--nocapture")
+        .env("SESSION_KEY", key)
+        .env("LOGIN", expr!(user, ":", password))
+        .reference(external)
         .http_endpoint("PUBLIC_PORT")
         .endpoint("admin", "ADMIN_PORT")
         .endpoint_scheme("admin", "http")
@@ -44,7 +58,14 @@ async fn run_host() -> Result<()> {
 
     let store = process(&host, "store")?.endpoint("sql", "SQL_PORT");
     let sql = store.get_endpoint("sql");
-    store.connection_string(sql.address());
+    store.connection_string(expr!(
+        "user=",
+        user,
+        ";password=",
+        password,
+        ";addr=",
+        sql.address()
+    ));
 
     process(&host, "probe")?
         .reference(api)
@@ -80,7 +101,14 @@ fn probe() -> Result<()> {
     ensure!(env::var("services__ops-ui__admin__0")? == admin);
     ensure!(env::var_os("services__ops-ui__http__0").is_none());
     ensure!(fs::read_to_string("configured")? == admin);
-    ensure!(tanzanite::discovery::connection_string("inventory-db")? == env::var("DB_ADDR")?);
+    let expected = format!(
+        "user=alice;password={PASSWORD};addr={}",
+        env::var("DB_ADDR")?
+    );
+    ensure!(
+        tanzanite::discovery::connection_string("inventory-db")? == expected,
+        "wrong connection string"
+    );
     ensure!(env::var_os("services__inventory-db__sql__0").is_none());
     ensure!(env::var("services__raw-db__sql__0")? == format!("tcp://{}", env::var("DB_ADDR")?));
     ensure!(env::var_os("ConnectionStrings__raw-db").is_none());
@@ -141,6 +169,29 @@ async fn check(root: &Path, id: &str) -> Result<()> {
         };
         let pid = api["pid"].as_u64().context("missing PID")?;
         ensure!(previous.replace(pid) != Some(pid));
+        ensure!(api["dependencies"] == serde_json::json!(["configure"]));
+        // The CLI and dashboard request the same console stream. Check the raw
+        // output is masked for the original and restarted processes.
+        let logs = loop {
+            let logs = client
+                .get(format!("http://{}/v1/logs/catalog-api", session.address))
+                .bearer_auth(&session.token)
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+            if logs.contains("login=") {
+                break logs;
+            }
+            sleep(Duration::from_millis(100)).await;
+        };
+        ensure!(
+            logs.contains("login=alice:*** external=*** session=***")
+                && !logs.contains(PASSWORD)
+                && !logs.contains(EXTERNAL),
+            "console did not mask configured and generated secrets"
+        );
         for name in ["http", "admin"] {
             let address: std::net::SocketAddr = api["endpoints"][name]
                 .as_str()
@@ -176,12 +227,29 @@ async fn discovered_urls_survive_producer_restart() -> Result<()> {
     match env::var(ROLE).as_deref() {
         Ok("host") => return run_host().await,
         Ok("catalog-api") => {
+            let key = env::var("SESSION_KEY")?;
+            ensure!(
+                fs::read("key-digest")? == Sha256::digest(&key)[..],
+                "session key changed"
+            );
+            let external = tanzanite::discovery::connection_string("external")?;
+            ensure!(external == EXTERNAL, "wrong external connection string");
+            println!(
+                "login={} external={external} session={key}",
+                env::var("LOGIN")?
+            );
             tokio::try_join!(serve("PUBLIC_PORT", "http"), serve("ADMIN_PORT", "admin"))?;
             return Ok(());
         }
         Ok("store") => return serve("SQL_PORT", "store").await,
         Ok("configure") => {
+            ensure!(env::var_os("TEST_DB_PASSWORD").is_none());
+            ensure!(env::var_os("TEST_CONNECTION").is_none());
+            ensure!(env::var_os("ConnectionStrings__external").is_none());
             ensure!(env::var("services__backend__http__0")? == "explicit");
+            let key = env::var("SESSION_KEY")?;
+            ensure!(!key.is_empty(), "missing generated key");
+            fs::write("key-digest", Sha256::digest(&key))?;
             fs::write("configured", env::var("services__backend__admin__0")?)?;
             return Ok(());
         }
@@ -202,6 +270,13 @@ async fn discovered_urls_survive_producer_restart() -> Result<()> {
         .env("TANZANITE_DASHBOARD", "0")
         .env("TANZANITE_DCP_AUTO_INSTALL", "0")
         .env("TANZANITE_CLI_PARENT", "1")
+        .env("TEST_DB_PASSWORD", PASSWORD)
+        .env("TEST_CONNECTION", EXTERNAL)
+        .env_remove("TANZANITE_PARAMETER_DB_USER")
+        .env_remove("Parameters__db-user")
+        .env_remove("TANZANITE_PARAMETER_GENERATED_KEY")
+        .env_remove("Parameters__generated-key")
+        .env_remove("ConnectionStrings__external")
         .env_remove("services__ops-ui__http__0")
         .env_remove("services__inventory-db__sql__0")
         .env_remove("ConnectionStrings__raw-db")

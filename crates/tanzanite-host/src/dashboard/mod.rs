@@ -59,6 +59,7 @@ impl Dashboard {
 
     pub(super) async fn serve(self, api: Api, descriptor: &SessionDescriptor) -> Result<()> {
         let stop = api.stop.clone();
+        let redactor = api.parameters.redactor.clone();
         let session = Session {
             api,
             id: descriptor.run_id.clone(),
@@ -79,7 +80,7 @@ impl Dashboard {
             )
             .route("/api/sessions/{id}/stop", post(shutdown))
             .with_state(Arc::new(session))
-            .merge(telemetry::router())
+            .merge(telemetry::router(redactor))
             .merge(ui::router())
             .layer(middleware::from_fn_with_state(
                 Arc::new(Access {

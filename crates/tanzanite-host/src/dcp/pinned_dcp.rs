@@ -34,16 +34,22 @@ async fn registers_observes_and_cleans_up_a_real_process() -> Result<()> {
         return serve_fixture(&port);
     }
     let temp = tempdir()?;
-    let mut session =
-        match DcpSession::start_cancelable(&temp.path().join("dcp"), false, pending()).await {
-            Ok(s) => s,
-            Err(err) => {
-                return Err(err.context(format!(
-                    "test diagnostics retained in {}",
-                    temp.keep().display()
-                )))
-            }
-        };
+    let mut session = match DcpSession::start_cancelable(
+        &temp.path().join("dcp"),
+        false,
+        &Default::default(),
+        pending(),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            return Err(err.context(format!(
+                "test diagnostics retained in {}",
+                temp.keep().display()
+            )))
+        }
+    };
     let client = session.client();
     let run = timeout(Duration::from_secs(30), async {
         client.create_service("smoke-tcp").await?;

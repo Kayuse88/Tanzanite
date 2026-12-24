@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::dcp::{ContainerRequest, DcpClient, DcpSession, DcpStartCancelled, Kind};
+use crate::dcp::{ContainerRequest, DcpSession, DcpStartCancelled, Kind};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::{future, stream, TryStreamExt};
 use tanzanite::{
@@ -22,10 +22,19 @@ use crate::control::{router, Action, Api, Controls, Registration};
 use crate::dashboard::Dashboard;
 use crate::discovery::Discovery;
 use crate::observe::{kind, terminal, Observation};
+use crate::parameters::Parameters;
 use crate::Application;
 use tanzanite::service_name;
 
 pub(crate) async fn run(app: Application) -> Result<()> {
+    // Fail before polling preparations or starting DCP when inputs are missing.
+    let parameters = Arc::new(Parameters::resolve(&app.model.parameters)?);
+    run_session(app, parameters.clone())
+        .await
+        .map_err(|error| parameters.sanitize_error(error))
+}
+
+async fn run_session(app: Application, parameters: Arc<Parameters>) -> Result<()> {
     let run_id = match env::var("TANZANITE_RUN_ID") {
         Ok(id) => Uuid::parse_str(&id).context("invalid TANZANITE_RUN_ID")?,
         Err(_) => Uuid::new_v4(),
@@ -83,6 +92,7 @@ pub(crate) async fn run(app: Application) -> Result<()> {
     let mut dcp = match DcpSession::start_cancelable(
         &directory.path().join("dcp"),
         needs_containers,
+        &parameters,
         stop.cancelled(),
     )
     .await
@@ -105,6 +115,7 @@ pub(crate) async fn run(app: Application) -> Result<()> {
     let execution = async {
         let _watches = observed.start(&client, &model);
         let api = Api {
+            parameters: parameters.clone(),
             client: client.clone(),
             model: model.clone(),
             observed: observed.clone(),
@@ -175,7 +186,15 @@ async fn prepare(app: Application, current: &Path) -> Result<AppModel> {
     // DCP allocates addresses for the consumer's network.
     for index in 0..model.resources.len() {
         let imported = model.reference_env(&model.resources[index])?;
-        model.resources[index].env.extend(imported);
+        let resource = &mut model.resources[index];
+        resource.env.extend(imported);
+        // External connection strings are inputs, not nodes in the workload graph.
+        resource.references.retain(|reference| {
+            !model
+                .parameters
+                .iter()
+                .any(|p| p.name == reference.resource)
+        });
     }
     let jobs = model.resources.iter_mut().filter_map(|resource| {
         let ResourceKindSpec::Process { program, cwd, .. } = &mut resource.kind else {
@@ -470,7 +489,9 @@ async fn launch_one(
     if spec.lifecycle == ResourceLifecycle::StartupTask {
         eprintln!("Running startup task '{}'", spec.name);
     }
-    let env_vars = discovery.environment(spec, &api.model, observed).await?;
+    let env_vars = discovery
+        .environment(spec, &api.model, observed, &api.parameters)
+        .await?;
     // Preserve the DCP Services and their public addresses. Only remove the
     // previous workload after its replacement's inputs have been validated.
     let remove_previous = async {
@@ -537,8 +558,12 @@ async fn launch_one(
         };
         // DCP removes console logs during cleanup, including on a build-only run.
         for source in ["stdout", "stderr"] {
-            if let Err(error) = print_task_output(client, &spec.name, source).await {
-                eprintln!("Reading {} {source}: {error:#}", spec.name);
+            if let Err(error) = print_task_output(api, &spec.name, source).await {
+                eprintln!(
+                    "Reading {} {source}: {:#}",
+                    spec.name,
+                    api.parameters.sanitize_error(error)
+                );
             }
         }
         result?;
@@ -564,10 +589,14 @@ async fn launch_one(
     }
 }
 
-async fn print_task_output(client: &DcpClient, name: &str, source: &str) -> Result<()> {
-    let mut response = client.log(Kind::Executable, name, source, false).await?;
+async fn print_task_output(api: &Api, name: &str, source: &str) -> Result<()> {
+    let response = api
+        .client
+        .log(Kind::Executable, name, source, false)
+        .await?;
+    let mut output = api.parameters.redactor.stream(response);
     let mut stderr = tokio::io::stderr();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = output.try_next().await? {
         stderr.write_all(&chunk).await?;
     }
     Ok(())

@@ -10,7 +10,8 @@ use anyhow::{bail, ensure, Context, Result};
 use crate::{
     AppModel, ContainerLifetime, ContainerMount, ContainerOptions, EndpointRef, EndpointSpec,
     EndpointTarget, EnvValue, HealthCheck, HealthCheckContext, HealthReport, MountSource,
-    ResourceKindSpec, ResourceLifecycle, ResourceRef, ResourceSpec, ServiceReference,
+    ParameterSpec, ResourceKindSpec, ResourceLifecycle, ResourceRef, ResourceSpec,
+    ServiceReference,
 };
 
 /// A deferred process build that yields its executable path.
@@ -41,6 +42,10 @@ impl ResourceBuilder {
 
     fn draft(&self) -> MutexGuard<'_, AppDraft> {
         self.draft.lock().expect("resource builder lock poisoned")
+    }
+
+    pub(super) fn edit_parameters<T>(&self, apply: impl FnOnce(&mut Vec<ParameterSpec>) -> T) -> T {
+        apply(&mut self.draft().model.parameters)
     }
 
     /// Register a process that can be launched directly.
@@ -433,8 +438,8 @@ impl<K> Resource<'_, K> {
         })
     }
 
-    /// Import the service's connection string or all its endpoint URLs. Pass an
-    /// [`EndpointRef`] to import just that URL, even if a connection string exists.
+    /// Import an external connection string, a service's connection string or all
+    /// its endpoint URLs. Pass an [`EndpointRef`] to import just that URL.
     /// Explicit [`Self::env`] values win. Add [`Self::wait`] separately for readiness.
     ///
     /// ```
@@ -471,7 +476,7 @@ impl<K> Resource<'_, K> {
         self.reference(reference)
     }
 
-    /// Export a literal or a value derived from this service's own endpoint.
+    /// Export a literal, a parameter, or an expression using this service's own endpoints.
     /// Consumers referencing the whole service receive `ConnectionStrings__<name>`.
     ///
     /// ```
@@ -608,6 +613,7 @@ pub(super) fn env_key(name: &str) -> String {
 
 fn validate(model: &AppModel) -> Result<()> {
     ensure!(!model.resources.is_empty(), "declare at least one resource");
+    model.validate_parameters()?;
     let mut resources = BTreeMap::new();
     let mut services = BTreeSet::new();
     for resource in &model.resources {
@@ -720,7 +726,7 @@ fn validate(model: &AppModel) -> Result<()> {
         for reference in resource
             .wait_for
             .iter()
-            .chain(resource.env.values().filter_map(EnvValue::endpoint))
+            .chain(resource.env.values().flat_map(EnvValue::endpoints))
         {
             let endpoint = resources
                 .get(reference.resource.as_str())

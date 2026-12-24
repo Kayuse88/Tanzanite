@@ -22,6 +22,8 @@ Treat the printed URL as a credential. Its fragment contains a separate dashboar
 - Use **Session actions** in the header to export the current resource list and telemetry window as JSON or stop the whole session after confirmation. The snapshot excludes raw console output. Export anything you need before stopping.
 - **Overview** shows request statistics when traces arrive. Otherwise, it shows running resources, endpoint count and uptime. P95 is the nearest-rank 95th percentile of observed trace duration. A trace counts as failed if any span reports an error. Resource activity bars show span and structured log counts relative to that resource’s peak.
 
+The Host masks exact values of declared secrets and external connection strings in console streams, status messages and telemetry text. Partial values and transformed strings can still appear. Keep credentials out of logs and telemetry. See [secret handling](../README.md#parameters-secrets-and-reference-expressions).
+
 ## Send OpenTelemetry
 
 Enable OpenTelemetry instrumentation and SDK exporters in your workloads. The Host sets `OTEL_SERVICE_NAME` to the resource name for local processes that have no service name configured. If neither exporter variable is already set, it supplies `OTEL_EXPORTER_OTLP_ENDPOINT` with the dashboard origin and `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`. Existing environment values take precedence. **Settings** shows an example for the current session.

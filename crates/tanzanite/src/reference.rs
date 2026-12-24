@@ -5,13 +5,15 @@ use anyhow::{ensure, Context, Result};
 use crate::{
     builder::env_key,
     discovery::{connection_key, service_key},
-    AppModel, EndpointRef, EndpointTarget, EnvValue, ResourceLifecycle, ResourceRef, ResourceSpec,
+    parameter::valid_segment,
+    AppModel, EndpointRef, EndpointTarget, EnvValue, ParameterKind, ResourceLifecycle, ResourceRef,
+    ResourceSpec,
 };
 
 #[cfg(test)]
 mod tests;
 
-/// A consumer's request for a whole service or one named endpoint.
+/// A consumer's request for a service, a named endpoint or an external connection string.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceReference {
     pub resource: String,
@@ -65,15 +67,8 @@ impl From<&EndpointRef> for ServiceReference {
 
 impl ResourceSpec {
     pub(super) fn validate_connection_string(&self) -> Result<()> {
-        match &self.connection_string {
-            None => {}
-            Some(EnvValue::Literal(value)) => ensure!(
-                !value.contains('\0'),
-                "invalid connection string on '{}'",
-                self.name
-            ),
-            Some(value) => {
-                let endpoint = value.endpoint().expect("nonliteral endpoint value");
+        if let Some(value) = &self.connection_string {
+            for endpoint in value.endpoints() {
                 ensure!(
                     endpoint.resource == self.name,
                     "connection string for '{}' must refer to its own endpoint",
@@ -103,28 +98,11 @@ impl AppModel {
         let name = &consumer.name;
         let mut aliases = BTreeMap::new();
         for reference in &consumer.references {
-            let target = self
-                .resources
-                .iter()
-                .find(|r| r.name == reference.resource)
-                .with_context(|| {
-                    format!(
-                        "'{name}' references unknown resource '{}'",
-                        reference.resource
-                    )
-                })?;
-            let provider = target.name.as_str();
-            ensure!(
-                target.lifecycle == ResourceLifecycle::Service,
-                "reference on '{name}' requires a service, got startup task '{provider}'"
-            );
+            let provider = reference.resource.as_str();
             let alias = reference.alias.as_deref().unwrap_or(provider);
             if reference.alias.is_some() {
                 ensure!(
-                    alias
-                        .split(['-', '_'])
-                        .all(|part| !part.is_empty()
-                            && part.bytes().all(|c| c.is_ascii_alphanumeric())),
+                    valid_segment(alias),
                     "invalid reference alias on '{name}' for '{provider}'"
                 );
             }
@@ -134,6 +112,30 @@ impl AppModel {
             ensure!(
                 source == provider,
                 "reference alias '{alias}' on '{name}' conflicts between '{source}' and '{provider}'"
+            );
+            if let Some(parameter) = self.parameters.iter().find(|p| p.name == provider) {
+                ensure!(
+                    parameter.kind == ParameterKind::ConnectionString,
+                    "reference on '{name}' requires a service or external connection string, use env() for parameter '{provider}'"
+                );
+                ensure!(
+                    reference.endpoint.is_none(),
+                    "external connection string '{provider}' has no endpoints"
+                );
+                generated.insert(
+                    connection_key(alias),
+                    EnvValue::Parameter(provider.to_owned()),
+                );
+                continue;
+            }
+            let target = self
+                .resources
+                .iter()
+                .find(|r| r.name == provider)
+                .with_context(|| format!("'{name}' references unknown resource '{provider}'"))?;
+            ensure!(
+                target.lifecycle == ResourceLifecycle::Service,
+                "reference on '{name}' requires a service, got startup task '{provider}'"
             );
             if let (None, Some(value)) = (&reference.endpoint, &target.connection_string) {
                 generated.insert(connection_key(alias), value.clone());

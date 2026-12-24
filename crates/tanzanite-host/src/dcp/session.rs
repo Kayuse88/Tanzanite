@@ -10,6 +10,8 @@ use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout, Instant};
 
 use super::{bootstrap, DcpClient, Kind};
+use crate::parameters::Parameters;
+use crate::redaction::Redactor;
 
 #[derive(Debug)]
 pub struct DcpStartCancelled;
@@ -30,8 +32,9 @@ pub struct DcpSession {
     stopped: bool,
 }
 
-fn dcp_command(path: &Path) -> Command {
+fn dcp_command(path: &Path, parameters: &Parameters) -> Command {
     let mut command = Command::new(path);
+    parameters.remove_sources(&mut command);
     // A nested Host can reuse this executable, but its stdin is not the CLI's
     // private lifetime pipe.
     command
@@ -41,10 +44,10 @@ fn dcp_command(path: &Path) -> Command {
     command
 }
 
-async fn probe(path: &Path, command: &str) -> Result<Value> {
+async fn probe(path: &Path, command: &str, parameters: &Parameters) -> Result<Value> {
     let result = timeout(
         Duration::from_secs(20),
-        dcp_command(path).arg(command).output(),
+        dcp_command(path, parameters).arg(command).output(),
     )
     .await
     .with_context(|| format!("DCP {command} timed out"))?
@@ -64,6 +67,7 @@ impl DcpSession {
     pub async fn start_cancelable(
         directory: &Path,
         needs_containers: bool,
+        parameters: &Parameters,
         cancel: impl Future<Output = ()>,
     ) -> Result<Self> {
         tokio::pin!(cancel);
@@ -76,7 +80,7 @@ impl DcpSession {
         let version = tokio::select! {
             biased;
             () = &mut cancel => return Err(DcpStartCancelled.into()),
-            result = probe(path, "version") => result?,
+            result = probe(path, "version", parameters) => result?,
         };
         let found = version["version"]
             .as_str()
@@ -90,7 +94,7 @@ impl DcpSession {
             let info = tokio::select! {
                 biased;
                 () = &mut cancel => return Err(DcpStartCancelled.into()),
-                result = probe(path,"info") => result?,
+                result = probe(path, "info", parameters) => result?,
             };
             ensure!(
                 info.pointer("/containers/installed")
@@ -124,7 +128,7 @@ impl DcpSession {
             .write(true)
             .open(&diagnostic_log)
             .with_context(|| format!("create {}", diagnostic_log.display()))?;
-        let mut cmd = dcp_command(path);
+        let mut cmd = dcp_command(path, parameters);
         cmd.arg("start-apiserver")
             .arg("--monitor")
             .arg(std::process::id().to_string())
@@ -145,7 +149,7 @@ impl DcpSession {
         let ready = tokio::select! {
             biased;
             () = &mut cancel => Err(anyhow::Error::from(DcpStartCancelled)),
-            result = connect(&mut child, &config_path) => result,
+            result = connect(&mut child, &config_path, &parameters.redactor) => result,
         };
         let client = match ready {
             Ok(client) => client,
@@ -293,7 +297,7 @@ fn startup_hint_only_reports_known_causes() {
     assert_eq!(startup_hint("unknown failure: private-data"), None);
 }
 
-async fn connect(child: &mut Child, config_path: &Path) -> Result<DcpClient> {
+async fn connect(child: &mut Child, config_path: &Path, redactor: &Redactor) -> Result<DcpClient> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut client = None;
     loop {
@@ -309,7 +313,7 @@ async fn connect(child: &mut Child, config_path: &Path) -> Result<DcpClient> {
                 }
             }
             None => match tokio::fs::read(config_path).await {
-                Ok(bytes) => match DcpClient::from_config(&bytes) {
+                Ok(bytes) => match DcpClient::from_config(&bytes, redactor.clone()) {
                     Ok(ready) => {
                         client = Some(ready);
                         continue;

@@ -27,6 +27,7 @@ pub(crate) use actions::{Action, Controls};
 
 #[derive(Clone)]
 pub(crate) struct Api {
+    pub parameters: Arc<crate::parameters::Parameters>,
     pub client: DcpClient,
     pub model: Arc<AppModel>,
     pub observed: Arc<Observation>,
@@ -109,7 +110,7 @@ impl ResourceView {
                 .chain(
                     spec.env
                         .values()
-                        .filter_map(EnvValue::endpoint)
+                        .flat_map(EnvValue::endpoints)
                         .map(|e| e.resource.as_str()),
                 )
                 .map(str::to_owned)
@@ -147,9 +148,23 @@ impl Api {
         self.model
             .resources
             .iter()
-            .map(|spec| self.controls.view(spec, &self.observed))
+            .map(|spec| {
+                let mut view = self.controls.view(spec, &self.observed)?;
+                for message in [&mut view.status.message, &mut view.status.health_message]
+                    .into_iter()
+                    .flatten()
+                {
+                    *message = self.parameters.redactor.redact(message);
+                }
+                Ok(view)
+            })
             .collect::<Result<Vec<_>>>()
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    self.parameters.redactor.redact(&e.to_string()),
+                )
+            })
     }
 
     pub(crate) async fn console(&self, name: &str, source: Option<&str>, follow: bool) -> Response {
@@ -163,10 +178,14 @@ impl Api {
         match self.client.log(kind(spec), name, source, follow).await {
             Ok(response) => (
                 [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                Body::from_stream(response.bytes_stream()),
+                Body::from_stream(self.parameters.redactor.stream(response)),
             )
                 .into_response(),
-            Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
+            Err(error) => (
+                StatusCode::BAD_GATEWAY,
+                self.parameters.redactor.redact(&error.to_string()),
+            )
+                .into_response(),
         }
     }
 }

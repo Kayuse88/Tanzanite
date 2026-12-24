@@ -202,12 +202,63 @@ The Host sets `services__api__http__0` on `web` to a URL such as `http://127.0.0
 | Consumer configuration | Environment supplied by the Host |
 | --- | --- |
 | `.reference(api)` or `.reference("api")` | One `services__api__<endpoint>__0` URL per endpoint, unless the service exports a connection string. |
-| `.reference(cache)` in the Redis example | Only `ConnectionStrings__cache`, read with `tanzanite::discovery::connection_string("cache")?`. A provider can export a literal or a value derived from its own endpoint. |
+| `.reference(cache)` in the Redis example | Only `ConnectionStrings__cache`, read with `tanzanite::discovery::connection_string("cache")?`. A provider can export a literal, a parameter or an expression using its own endpoints. |
 | `.reference(cache.get_endpoint("redis"))` | Only `services__cache__redis__0`, even when the service exports a connection string. |
 | `.reference_as(cache.get_endpoint("redis"), "store")` | The same URL under `services__store__redis__0`. Aliases are local to the consumer. Use ASCII letters and digits with optional single `-` or `_` separators. |
 | `.env("DB_ADDR", cache.get_endpoint("redis").address())` | A custom key containing `host:port`. Endpoint references also provide `.host()`, `.port()` and `.url()`. Explicit `.env()` settings take precedence over generated variables. |
 
 Local processes receive a published loopback address. Containers reach other containers at `<resource>.dev.internal:<target-port>` and local processes through a DCP tunnel at `host.tanzanite.internal:<assigned-port>`. The Host creates a shared network for the participating containers only when a container consumes an endpoint. Treat those containers as peers on the same network. The first tunnel may require an image download and build.
+
+### Parameters, secrets and reference expressions
+
+Declare inputs once in the Host. Pass their handles to `.env()` or combine them with endpoint values using `expr!()`. This example reads `DB_PASSWORD` from the Host environment and gives both the database and the API the same password.
+
+```rust
+use tanzanite_host::{expr, Host};
+
+let host = Host::new();
+let user = host.add_parameter("db-user").default("app");
+let password = host.add_secret("db-password").from_env("DB_PASSWORD");
+let db = host.add_container("db", "postgres:17")
+    .env("POSTGRES_USER", user)
+    .env("POSTGRES_PASSWORD", password)
+    .endpoint("sql", 5432)
+    .tcp_health_check("sql");
+
+let sql = db.get_endpoint("sql");
+db.connection_string(expr!(
+    "Host=", sql.host(), ";Port=", sql.port(),
+    ";Username=", user, ";Password=", password,
+));
+
+host.add_process("api", "./api").reference(db).wait(db);
+```
+
+The API receives `ConnectionStrings__db`. A local process gets the published loopback address. A container on the discovery network gets `db.dev.internal` and port `5432`. Expressions may contain other expressions. They concatenate their parts literally. Choose values compatible with the target format or handle quoting and escaping for that format. For incremental assembly, use `ReferenceExpression::new().append("server=").append(sql.address())`.
+
+| Declaration | First environment key | Fallback key |
+|---|---|---|
+| `host.add_parameter("db-user")` | `TANZANITE_PARAMETER_DB_USER` | `Parameters__db-user` |
+| `host.add_secret("db-password")` | `TANZANITE_PARAMETER_DB_PASSWORD` | `Parameters__db-password` |
+| `host.add_connection_string("orders")` | `TANZANITE_CONNECTION_STRING_ORDERS` | `ConnectionStrings__orders` |
+
+`.from_env("KEY")` replaces both lookup keys. The Host validates names and references at `build()`, then reads every declared input once at the beginning of `run()`, before preparing projects or starting DCP. Missing inputs fail startup unless you choose one fallback.
+
+- `.default("app")` supplies a literal if the source is absent. Keep credentials out of source code.
+- `.optional()` supplies an empty string for an absent value. Secrets and external connection strings otherwise reject empty values.
+- `.generate()` on a secret creates a URL-safe value from 32 random bytes if the source is absent. All consumers and restarts share it for that run. For persistent databases, supply a stable password externally. A generated fallback changes on the next Host run.
+
+To connect to an existing service, declare its connection string without starting another process or container.
+
+```rust
+let orders = host.add_connection_string("orders").from_env("ORDERS_DSN");
+host.add_process("worker", "./worker")
+    .reference_as(orders, "store");
+```
+
+The worker receives `ConnectionStrings__store`. An external connection has no workload to wait for. Use `.env("DATABASE_URL", orders)` to choose a different variable name.
+
+**Secret handling.** The Host removes declared source keys from DCP's inherited environment and maps values to consumers explicitly. Tanzanite masks exact secret and external connection string values as `***` in console output, startup task logs, status messages and dashboard telemetry text. This cannot cover fragments or application-specific encodings. The Host, build tools, container engine and workloads that receive the values can access plaintext. Avoid logging credentials and treat engine diagnostics as private.
 
 ### Health checks and startup dependencies
 
@@ -483,7 +534,7 @@ TANZANITE_TEST_ENGINE=docker cargo test --locked -p tanzanite-host --test contai
 TANZANITE_TEST_ENGINE=docker cargo test --locked -p tanzanite-host --test container_discovery -- --ignored
 ```
 
-Run the local DCP integration tests for process cleanup, startup tasks, environment injection and dashboard lifecycle.
+Run the local DCP integration tests for process cleanup, startup tasks, environment injection, secret masking and dashboard lifecycle.
 
 ```sh
 cargo test --locked -p tanzanite-host --lib dcp::pinned_dcp -- --ignored

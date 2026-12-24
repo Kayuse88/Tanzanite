@@ -17,6 +17,8 @@ mod discovery;
 mod environment;
 mod health;
 mod observe;
+mod parameters;
+mod redaction;
 mod runtime;
 
 use std::collections::BTreeMap;
@@ -26,9 +28,10 @@ use std::ops::{Deref, DerefMut};
 use anyhow::Result;
 use tanzanite::ProcessPreparation;
 pub use tanzanite::{
-    AppModel, Container, ContainerLifetime, ContainerMount, ContainerOptions, EndpointRef,
+    expr, AppModel, Container, ContainerLifetime, ContainerMount, ContainerOptions, EndpointRef,
     EndpointTarget, EnvValue, HealthCheck, HealthCheckContext, HealthReport, HealthStatus,
-    MountSource, Process, Resource, ResourceBuilder, ResourceRef, ServiceReference,
+    MountSource, Parameter, ParameterKind, ParameterSpec, Process, ReferenceExpression, Resource,
+    ResourceBuilder, ResourceRef, ServiceReference,
 };
 
 /// Declare local resources and their dependencies before building an application.

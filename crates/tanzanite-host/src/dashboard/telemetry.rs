@@ -12,11 +12,13 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use flate2::read::MultiGzDecoder;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::redaction::Redactor;
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const CAPACITY: usize = 2_000;
@@ -38,10 +40,11 @@ struct Store {
     metrics: History,
 }
 
-pub(super) fn router() -> Router {
+pub(super) fn router(redactor: Redactor) -> Router {
     Router::new()
         .route("/api/telemetry", get(snapshot))
         .route("/v1/{signal}", post(receive))
+        .layer(Extension(redactor))
         .layer(DefaultBodyLimit::max(MAX_BYTES))
         .with_state(Shared::default())
 }
@@ -104,6 +107,7 @@ enum Signal {
 
 async fn receive(
     State(store): State<Shared>,
+    Extension(redactor): Extension<Redactor>,
     Path(signal): Path<String>,
     headers: HeaderMap,
     bytes: Bytes,
@@ -149,7 +153,7 @@ async fn receive(
         } else {
             &bytes[..]
         };
-        convert::decode(signal, binary, body)
+        convert::decode(signal, binary, body, &redactor)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

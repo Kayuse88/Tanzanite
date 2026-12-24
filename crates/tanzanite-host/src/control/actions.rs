@@ -177,11 +177,13 @@ impl Api {
         match result.await.map_err(|_| unavailable())? {
             Ok(()) => Ok(StatusCode::NO_CONTENT),
             Err(error) => {
-                eprintln!("{action:?} '{name}' failed: {error:#}");
                 // Full DCP responses may contain environment values or arguments.
+                let message = self.parameters.redactor.redact(&error.to_string());
+                let error = self.parameters.sanitize_error(error);
+                eprintln!("{action:?} '{name}' failed: {error:#}");
                 Err((
                     StatusCode::BAD_GATEWAY,
-                    format!("{action:?} '{name}' failed: {error}"),
+                    format!("{action:?} '{name}' failed: {message}"),
                 ))
             }
         }
